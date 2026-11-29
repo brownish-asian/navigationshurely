@@ -209,6 +209,13 @@ namespace navigationshurely.services
                         ? _librarian.SelectProfile(args[0])
                         : "Usage: useprofile [profile_name]";
 
+                case "reset":
+                    return ExecuteReset(args);
+
+                case "colour":
+                case "color":
+                    return ExecuteColour(args);
+
                 case "pstn":
                     return ExecutePosition(args, relative: false);
 
@@ -345,6 +352,101 @@ namespace navigationshurely.services
         // ----------------------------------------------------
         // CONTROL POSITIONING
         // ----------------------------------------------------
+
+        private string ExecuteReset(List<string> args)
+        {
+            if (args.Count == 0)
+                return _librarian.ResetProfile();
+
+            if (args.Count == 1 && string.Equals(
+                args[0], "--all", StringComparison.OrdinalIgnoreCase))
+            {
+                return _librarian.ResetFileSystem();
+            }
+
+            if (args.Count == 1 && !args[0].StartsWith("-", StringComparison.Ordinal))
+                return _librarian.ResetProfile(args[0]);
+
+            return "Usage: reset [profile_name] | reset --all";
+        }
+
+        private string ExecuteColour(List<string> args)
+        {
+            const string usage =
+                "Usage: colour <control> [--foreground <colour>] [--background <colour>] " +
+                "[--border <colour>] [--accent <colour>]";
+
+            if (args.Count < 3)
+                return usage;
+
+            if (!TryParseControl(args[0], out Controls control))
+                return $"colour: '{args[0]}' is not a recognised control.";
+
+            string? foreground = null;
+            string? background = null;
+            string? border = null;
+            string? accent = null;
+
+            for (int i = 1; i < args.Count; i++)
+            {
+                string option = args[i].ToLowerInvariant();
+
+                if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    return $"colour: missing value for '{args[i]}'.";
+
+                string value = args[++i];
+                string? existing;
+                switch (option)
+                {
+                    case "--foreground":
+                        existing = foreground;
+                        if (existing != null)
+                            return "colour: '--foreground' was supplied more than once.";
+                        foreground = value;
+                        break;
+
+                    case "--background":
+                        existing = background;
+                        if (existing != null)
+                            return "colour: '--background' was supplied more than once.";
+                        background = value;
+                        break;
+
+                    case "--border":
+                    case "--borderbrush":
+                        existing = border;
+                        if (existing != null)
+                            return "colour: '--border' was supplied more than once.";
+                        border = value;
+                        break;
+
+                    case "--accent":
+                        existing = accent;
+                        if (existing != null)
+                            return "colour: '--accent' was supplied more than once.";
+                        accent = value;
+                        break;
+
+                    default:
+                        return $"colour: unknown option '{args[i - 1]}'.";
+                }
+            }
+
+            try
+            {
+                Config config = _librarian.CurrentProfile.GetControlConfig(control);
+                config.SetColours(foreground, background, border, accent);
+            }
+            catch (Exception ex) when (
+                ex is ArgumentException ||
+                ex is FormatException ||
+                ex is InvalidOperationException)
+            {
+                return $"colour: {ex.Message}";
+            }
+
+            return $"colour: {control} colours updated.";
+        }
 
         private string ExecutePosition(
             List<string> args,
@@ -1123,9 +1225,12 @@ namespace navigationshurely.services
                 "Profiles:\n" +
                 "  profiles            List profiles\n" +
                 "  mkprofile name      Create profile\n" +
-                "  useprofile name     Select active profile\n\n" +
+                "  useprofile name     Select active profile\n" +
+                "  reset [name]        Reset active or named profile\n" +
+                "  reset --all         Restore the entire virtual filesystem\n\n" +
 
-                "Control positioning:\n" +
+                "Control appearance and positioning:\n" +
+"  colour control [colour options] Change profile-backed colours\n" +
 "  pstn control [--x L] [--y T] Set absolute position\n" +
 "  shift control [--dx X] [--dy Y] Move relative to current position\n\n" +
 
@@ -1236,6 +1341,18 @@ namespace navigationshurely.services
                 "mkprofile" => "mkprofile [name]\nCreates a profile with a configuration for every Controls enum member.",
 
                 "useprofile" => "useprofile [name]\nSelects a profile and changes the working directory to it.",
+
+                "reset" =>
+                    "reset [profile_name] | reset --all\n" +
+                    "Without an argument, restores the active profile to its factory control configurations and removes custom files/directories inside it.\n" +
+                    "With a profile name, resets only that profile. Other profiles remain unchanged.\n" +
+                    "--all rebuilds the virtual filesystem to its original baseline: one default_profile with default configurations.",
+
+                "colour" or "color" =>
+                    "colour <control> [--foreground <colour>] [--background <colour>] [--border <colour>] [--accent <colour>]\n" +
+                    "Changes one or more solid colours in the active profile's control configuration.\n" +
+                    "Colours accept WPF colour names or hexadecimal values, for example #FF54C8FF or CornflowerBlue.\n" +
+                    "The changes are stored in that profile and follow it when switching profiles.",
 
                 "history" => "history\nDisplays previously entered commands.",
 

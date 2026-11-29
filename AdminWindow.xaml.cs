@@ -48,6 +48,7 @@ namespace navigationshurely
             TerminalOutput.ItemsSource = _organiser.Transcript;
             this.kingState = kingState;
             this.librarian = librarian;
+            DataContext = kingState;
 
             _inputHandler.WorkingDirectoryProvider =
     librarian.WorkingDirectory;
@@ -547,10 +548,10 @@ namespace navigationshurely
             // Match MainWindow's global Ctrl+Q exit shortcut even while the
             // elevated terminal or its Vim editor owns keyboard focus.
             //if (e.Key == Key.Q &&
-              //  (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+            //  (Keyboard.Modifiers & ModifierKeys.Control) != 0)
             //{
-              //  e.Handled = true;
-                //Application.Current?.Shutdown();
+            //  e.Handled = true;
+            //Application.Current?.Shutdown();
             //}
         }
 
@@ -663,7 +664,7 @@ namespace navigationshurely
                     };
                     PopupSlide.BeginAnimation(TranslateTransform.XProperty, scale);
                 }
-                    
+
             }));
         }
     }

@@ -16,16 +16,26 @@ namespace navigationshurely.models
         public int LastChapterNumber { get; set; }
         public int LastVerseNumber { get; set; }
         public int LastTranslationNumber { get; set; }
+        public double LastVerseFontSizeAdjustment { get; set; }
 
         public Layout LastPreferredLayout { get; set; }
 
         public bool LastOptionsHint { get; set; }
 
-        public Dictionary<int, Verse> LastMarks { get; set; }
+        // Existing settings files remain compatible: VerseReference retains the
+        // same BookId/Chapter/VerseNumber JSON fields, while obsolete Verse text
+        // and selection fields are safely ignored during deserialisation.
+        public Dictionary<int, VerseReference> LastMarks { get; set; }
 
         // Persist the active profile and the complete virtual terminal filesystem.
         public string ActiveProfileName { get; set; } = "default_profile";
         public FileSystemSnapshot TerminalFileSystem { get; set; } = new();
+
+        // The Windows identity (SID where available) that completed the one-time admin unlock.
+        // SettingsGuy stores this file under the current user's LocalAppData,
+        // and MainWindow also checks the stored identity so copied settings do not grant
+        // admin access to a different Windows account.
+        public string AdminVerifiedUserIdentity { get; set; } = string.Empty;
 
         public AppSettings()
         {
@@ -34,7 +44,8 @@ namespace navigationshurely.models
             LastChapterNumber = 1;
             LastVerseNumber = 1;
             LastTranslationNumber = 1;
-            LastMarks = new Dictionary<int, Verse>();
+            LastVerseFontSizeAdjustment = 0;
+            LastMarks = new Dictionary<int, VerseReference>();
             LastPreferredLayout = Layout.Guided;
             LastOptionsHint = true;
         }

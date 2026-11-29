@@ -293,7 +293,7 @@ namespace navigationshurely.services
             ["isaa"] = 19139003,
             ["swpa"] = 19139004,
             ["ikas"] = 19139005,
-            ["amsi"] = 19139014,
+            ["amsi"] = 51003015,
             ["tmag"] = 19143010,
             ["pnbb"] = 19150006,
             ["uunk"] = 20001002,

@@ -22,8 +22,8 @@
             CornerRadius="15, 0, 0, 15"
             RenderTransformOrigin="1,1"
             BorderThickness="4"
-            BorderBrush="#6b6b6a"
-            Background="#2e2e2e">
+            BorderBrush="{Binding ActiveProfile.TerminalConfig.BorderBrush, Mode=OneWay}"
+            Background="{Binding ActiveProfile.TerminalConfig.Background, Mode=OneWay}">
 
         <Border.RenderTransform>
             <TransformGroup>
@@ -53,7 +53,7 @@
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
                             <TextBlock Text="{Binding}"
-                                       Foreground="White"
+                                       Foreground="{Binding DataContext.ActiveProfile.TerminalConfig.Foreground, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
                                        FontFamily="Consolas"
                                        FontSize="16"
                                        TextWrapping="Wrap"
@@ -72,11 +72,11 @@
                      Focusable="True"
                      FocusVisualStyle="{x:Null}"
                      BorderThickness="0"
-                     Background="Transparent"
+                     Background="{Binding ActiveProfile.EnterBoxConfig.Background, Mode=OneWay}"
                      Padding="30"
                      Margin="0"
-                     Foreground="White"
-                     CaretBrush="White"
+                     Foreground="{Binding ActiveProfile.EnterBoxConfig.Foreground, Mode=OneWay}"
+                     CaretBrush="{Binding ActiveProfile.EnterBoxConfig.Accent, Mode=OneWay}"
                      HorizontalAlignment="Left"
                      VerticalAlignment="Bottom"
                      FontFamily="Consolas"
@@ -196,7 +196,7 @@
 
                         <TextBlock x:Name="VimModeText"
                                    DockPanel.Dock="Left"
-                                   Foreground="#8fc7ff"
+                                   Foreground="{Binding DataContext.ActiveProfile.TerminalConfig.Accent, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
                                    FontFamily="Consolas"
                                    FontSize="13"
                                    FontWeight="Bold"

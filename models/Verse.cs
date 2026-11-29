@@ -13,6 +13,18 @@ namespace navigationshurely.models
 
         private bool _selected;
 
+        public Verse() { }
+
+        public Verse(VerseData data)
+        {
+            ArgumentNullException.ThrowIfNull(data);
+            BookId = data.BookId;
+            Chapter = data.Chapter;
+            VerseNumber = data.VerseNumber;
+            TagalogText = data.TagalogText;
+            EnglishText = data.EnglishText;
+        }
+
         public bool Selected
         {
             get => _selected;
@@ -28,17 +40,14 @@ namespace navigationshurely.models
             }
         }
 
-        public string TagalogText { get; set; } = "";
-        public string EnglishText { get; set; } = "";
+        // The underlying content and coordinates are immutable after creation.
+        // Only Selected is presentation state and may change while displayed.
+        public string TagalogText { get; init; } = "";
+        public string EnglishText { get; init; } = "";
 
-
-        private int translationId;
-
-        public int BookId { get; set; }
-
-        public int Chapter { get; set; }
-
-        public int VerseNumber { get; set; }
+        public int BookId { get; init; }
+        public int Chapter { get; init; }
+        public int VerseNumber { get; init; }
 
         public string Text
         {
@@ -72,13 +81,15 @@ namespace navigationshurely.models
             return result;
         }
 
-        public string Title()
+        public string Title() => GetBookTitle(
+            BookId,
+            BibleDatabase.Master().TranslationNumber());
+
+        public static string GetBookTitle(int bookId, int translationId)
         {
-            BibleDatabase database = BibleDatabase.Master();
-            translationId = database.TranslationNumber();
             if (translationId == 1)
             {
-                switch (BookId)
+                switch (bookId)
                 {
                     case 1: return "GENESIS";
                     case 2: return "EXODO";
@@ -154,7 +165,7 @@ namespace navigationshurely.models
             }
             else if (translationId == 2)
             {
-                switch (BookId)
+                switch (bookId)
                 {
                     case 1: return "GENESIS";
                     case 2: return "EXODUS";

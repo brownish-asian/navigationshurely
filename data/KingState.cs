@@ -9,26 +9,24 @@ namespace navigationshurely.data
     public class KingState : INotifyPropertyChanged
     {
         private readonly Librarian _librarian;
+        private Profile? _observedProfile;
 
         public event PropertyChangedEventHandler? PropertyChanged;
 
         private Visibility _testControlsVisibility =
-            Visibility.Visible;
+            Visibility.Collapsed;
 
-        public Profile ActiveProfile =>
-            _librarian.CurrentProfile;
+        public Profile ActiveProfile => _librarian.CurrentProfile;
 
         public Visibility TestControlsVisibility
         {
             get => _testControlsVisibility;
-
             set
             {
                 if (_testControlsVisibility == value)
                     return;
 
                 _testControlsVisibility = value;
-
                 OnPropertyChanged();
             }
         }
@@ -38,8 +36,8 @@ namespace navigationshurely.data
             _librarian = librarian ??
                 throw new ArgumentNullException(nameof(librarian));
 
-            _librarian.PropertyChanged +=
-                Librarian_PropertyChanged;
+            ObserveActiveProfile(_librarian.CurrentProfile);
+            _librarian.PropertyChanged += Librarian_PropertyChanged;
         }
 
         private void Librarian_PropertyChanged(
@@ -49,8 +47,31 @@ namespace navigationshurely.data
             if (string.IsNullOrEmpty(e.PropertyName) ||
                 e.PropertyName == nameof(Librarian.CurrentProfile))
             {
+                ObserveActiveProfile(_librarian.CurrentProfile);
                 OnPropertyChanged(nameof(ActiveProfile));
             }
+        }
+
+        private void ObserveActiveProfile(Profile profile)
+        {
+            if (ReferenceEquals(_observedProfile, profile))
+                return;
+
+            if (_observedProfile != null)
+                _observedProfile.PropertyChanged -= ActiveProfile_PropertyChanged;
+
+            _observedProfile = profile;
+            _observedProfile.PropertyChanged += ActiveProfile_PropertyChanged;
+        }
+
+        private void ActiveProfile_PropertyChanged(
+            object? sender,
+            PropertyChangedEventArgs e)
+        {
+            // Targeted profile resets recreate its Config children without
+            // replacing the Profile object. Bubble that structural change so
+            // MainWindow can refresh the selected editor configuration too.
+            OnPropertyChanged(nameof(ActiveProfile));
         }
 
         protected virtual void OnPropertyChanged(

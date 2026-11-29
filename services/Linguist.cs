@@ -185,6 +185,7 @@ namespace navigationshurely.services
             ['p'] = 14,
             ['m'] = 15,
             ['q'] = 20,
+            ['x'] = 100,
         };
 
 
@@ -795,6 +796,22 @@ namespace navigationshurely.services
             if (k == '/')
             {
                 ExitSearchMode();
+                return validity;
+            }
+
+            // Do not let an untouched search session enter Filter mode. It is
+            // still possible to run a filter-only search once at least one
+            // actual search criterion has been supplied, but an entirely
+            // empty draft should remain in Query mode until the user adds one.
+            // Handle both Tab directions because either can otherwise move
+            // Query -> Filter when no results are available.
+            if ((k == '+' || k == '\u0003') &&
+                state == State.Query &&
+                !HasSearchCriteria())
+            {
+                commandString = "/" + searchQuery;
+                validity = EntireCommandStatus.Valid;
+                NotifySearchDraftVisibilityChanged();
                 return validity;
             }
 

@@ -14,6 +14,7 @@ using navigationshurely.services;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using System.Security.Principal;
 using navigationshurely.data;
 using navigationshurely.terminal;
 
@@ -50,10 +51,16 @@ namespace navigationshurely
             "images/dbw17.jpg"
         };
 
-        private readonly Brush normalBackgroundColor;
-        private readonly Brush normalBorderBrush;
+        private Brush normalBackgroundColor =>
+            librarian.CurrentProfile.GuidedHudConfig.Background;
+
+        private Brush normalBorderBrush =>
+            librarian.CurrentProfile.GuidedHudConfig.BorderBrush;
+
         private readonly Brush transparentBrush;
-        private readonly Brush activeBorderBrush;
+
+        private Brush activeBorderBrush =>
+            librarian.CurrentProfile.GuidedHudConfig.Accent;
 
         // Reuse brushes for command colours instead of allocating one on
         // every key press. WPF brushes are frozen before being cached.
@@ -106,6 +113,8 @@ namespace navigationshurely
             }
         };
 
+        private readonly string currentWindowsUserIdentity;
+
         private AppSettings plumber = null!;
         private string backgroundImagePath = "images/dbw59.jpg";
         private Layout layout = Layout.Classic;
@@ -157,9 +166,14 @@ namespace navigationshurely
         public MainWindow()
         {
             InitializeComponent();
+            currentWindowsUserIdentity = GetCurrentWindowsUserIdentity();
 
             SettingsGuy settingsGuy = new SettingsGuy();
             plumber = settingsGuy.loAd();
+            plumber.LastMarks ??= new Dictionary<int, VerseReference>();
+            verseFontSizeAdjustment = NormalizeVerseFontSizeAdjustment(
+                plumber.LastVerseFontSizeAdjustment);
+
             try
             {
                 librarian.RestoreFileSystem(plumber.TerminalFileSystem);
@@ -226,14 +240,8 @@ namespace navigationshurely
                 new Uri(backgroundImagePath, UriKind.Relative));
             optionsVisible = plumber.LastOptionsHint;
 
-            normalBackgroundColor = CreateFrozenBrush(
-                Color.FromArgb(0x55, 0x07, 0x13, 0x20));
-            normalBorderBrush = CreateFrozenBrush(
-                Color.FromRgb(0x68, 0x78, 0x8C));
             transparentBrush = CreateFrozenBrush(
                 Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF));
-            activeBorderBrush = CreateFrozenBrush(
-                Color.FromRgb(0xE5, 0xB9, 0x4F));
 
             inputHandler = new InputHandler(_aliasCatalog);
             _database = BibleDatabase.Master(plumber.LastTranslationNumber);
@@ -322,6 +330,7 @@ namespace navigationshurely
                 lastMeasuredVerseWidth = -1;
                 lastMeasuredVerseHeight = -1;
                 AdjustVerseFontSize(force: true);
+                InterfaceUpdate(commandWasProcessedByNavigator: false);
             }
         }
 
@@ -358,6 +367,17 @@ namespace navigationshurely
             if (settingsSaved)
                 return;
 
+            PersistSettingsSnapshot();
+            settingsSaved = true;
+        }
+
+        /// <summary>
+        /// Refreshes and writes the settings snapshot. This is also used at
+        /// the moment admin verification succeeds so a crash immediately
+        /// afterwards cannot discard the user's one-time verification.
+        /// </summary>
+        private void PersistSettingsSnapshot()
+        {
             Verse currentVerse = navigator.CurrentVerse;
 
             plumber.LastTranslationNumber = _database.TranslationNumber();
@@ -365,6 +385,8 @@ namespace navigationshurely
             plumber.LastBookNumber = currentVerse.BookId;
             plumber.LastChapterNumber = currentVerse.Chapter;
             plumber.LastVerseNumber = currentVerse.VerseNumber;
+            plumber.LastVerseFontSizeAdjustment =
+                NormalizeVerseFontSizeAdjustment(verseFontSizeAdjustment);
             plumber.LastImageFilePath = backgroundImagePath;
             plumber.LastPreferredLayout = layout;
             plumber.LastOptionsHint = optionsVisible;
@@ -373,7 +395,6 @@ namespace navigationshurely
 
             SettingsGuy settingsGuy = new SettingsGuy();
             settingsGuy.saVe(plumber);
-            settingsSaved = true;
         }
 
         // =========================================================
@@ -431,6 +452,15 @@ namespace navigationshurely
                 return;
             }
 
+            // Ctrl+Alt+T is the familiar Linux desktop terminal shortcut.
+            // It is intentionally available only to the Windows account that
+            // completed the one-time in-app admin verification.
+            if (TryHandleAdminTerminalShortcut(e))
+            {
+                e.Handled = true;
+                return;
+            }
+
             // Global verse zoom shortcuts are intercepted before the parser.
             // They therefore work in every mode, including partial aliases,
             // filters, query editing and absolute-path input.
@@ -468,6 +498,60 @@ namespace navigationshurely
                         terminal.FocusCommandLine();
                     }
                 }));
+        }
+
+        private bool TryHandleAdminTerminalShortcut(KeyEventArgs e)
+        {
+            if (!IsAdminVerifiedForCurrentUser)
+                return false;
+
+            ModifierKeys modifiers = Keyboard.Modifiers;
+            if (modifiers != (ModifierKeys.Control | ModifierKeys.Alt))
+                return false;
+
+            Key pressedKey = e.Key == Key.System
+                ? e.SystemKey
+                : e.Key;
+
+            if (pressedKey != Key.T)
+                return false;
+
+            ShowAdminTerminal();
+            return true;
+        }
+
+        private bool IsAdminVerifiedForCurrentUser =>
+            !string.IsNullOrWhiteSpace(plumber.AdminVerifiedUserIdentity) &&
+            string.Equals(
+                plumber.AdminVerifiedUserIdentity,
+                currentWindowsUserIdentity,
+                StringComparison.Ordinal);
+
+        private static string GetCurrentWindowsUserIdentity()
+        {
+            try
+            {
+                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+                string? userSid = identity.User?.Value;
+                if (!string.IsNullOrWhiteSpace(userSid))
+                    return userSid;
+            }
+            catch
+            {
+                // WPF runs on Windows. Retain a per-account fallback for
+                // restricted environments where the token SID is unavailable.
+            }
+
+            return $"{Environment.MachineName}\\{Environment.UserName}";
+        }
+
+        private void TestPanelExit_Click(object sender, RoutedEventArgs e)
+        {
+            // Only the panel's exit affordance is wired in this version.
+            // The `test` command and diagnostic/logging pipeline remain for
+            // the next implementation pass, as requested.
+            kingState.TestControlsVisibility = Visibility.Collapsed;
+            e.Handled = true;
         }
 
         private bool TryHandleVerseFontShortcut(KeyEventArgs e)
@@ -513,14 +597,25 @@ namespace navigationshurely
 
         private void ChangeVerseFontSize(double adjustment)
         {
-            verseFontSizeAdjustment = Math.Clamp(
-                verseFontSizeAdjustment + adjustment,
-                MinVerseFontSize - MaxVerseFontSize,
-                MaxManualVerseFontSize - MinVerseFontSize);
+            verseFontSizeAdjustment = NormalizeVerseFontSizeAdjustment(
+                verseFontSizeAdjustment + adjustment);
 
             // Force a fresh fit calculation so the manual adjustment is
             // immediately reflected, even when the window size is unchanged.
             AdjustVerseFontSize(force: true);
+        }
+
+        private static double NormalizeVerseFontSizeAdjustment(double adjustment)
+        {
+            // Old settings files do not contain this value, and malformed or
+            // non-finite values must never reach WPF's FontSize property.
+            if (!double.IsFinite(adjustment))
+                return 0;
+
+            return Math.Clamp(
+                adjustment,
+                MinVerseFontSize - MaxVerseFontSize,
+                MaxManualVerseFontSize - MinVerseFontSize);
         }
 
         // Processes a character originating from a clickable UI option.
@@ -557,14 +652,26 @@ namespace navigationshurely
 
         private void AdminSesh()
         {
-            if (navigator.IsAllowed())
+            // Once verified, this Windows account keeps admin access. The
+            // first successful unlock still requires the exact sudo -i query
+            // and the Exodus 28:17 / English-KJV context checked by the parser
+            // and BibleNavigator respectively.
+            if (IsAdminVerifiedForCurrentUser)
             {
                 ShowAdminTerminal();
+                return;
             }
-            else
+
+            if (navigator.IsAdminUnlockContextValid())
             {
-                navigator.ProcessCommand(inputHandler.GetCommand());
+                plumber.AdminVerifiedUserIdentity = currentWindowsUserIdentity;
+                PersistSettingsSnapshot();
+                ShowAdminTerminal();
+                return;
             }
+
+            // An unsuccessful first-time unlock remains an ordinary search.
+            navigator.ProcessCommand(inputHandler.GetCommand());
         }
 
         private void GuidedModeBox_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -892,8 +999,12 @@ namespace navigationshurely
                 rightList.ItemsSource = null;
                 rightList.ItemTemplate =
                     (DataTemplate)FindResource("SearchVerseTemplate");
-                rightListBorder.BorderBrush = Brushes.Transparent;
-                bottomListBorder.BorderBrush = Brushes.Transparent;
+                rightListBorder.SetCurrentValue(
+                    Border.BorderBrushProperty,
+                    librarian.CurrentProfile.RightListConfig.BorderBrush);
+                bottomListBorder.SetCurrentValue(
+                    Border.BorderBrushProperty,
+                    librarian.CurrentProfile.BottomListConfig.BorderBrush);
                 frequencyBox.Text = string.Empty;
             }
             else
@@ -1012,7 +1123,9 @@ namespace navigationshurely
                     .Select(pair => new MarkedVerseItem
                     {
                         KeyCode = pair.Key,
-                        Verse = pair.Value
+                        BookId = pair.Value.BookId,
+                        Chapter = pair.Value.Chapter,
+                        VerseNumber = pair.Value.VerseNumber
                     })
                     .ToList();
             }
@@ -1067,10 +1180,9 @@ namespace navigationshurely
 
                             BookId = pair.Value,
 
-                            BookTitle = new Verse
-                            {
-                                BookId = pair.Value
-                            }.Title()
+                            BookTitle = Verse.GetBookTitle(
+                                pair.Value,
+                                _database.TranslationNumber())
                         })
                         .ToList();
 
@@ -1208,16 +1320,24 @@ namespace navigationshurely
 
         private void UpdateClassicBorders(State currentState)
         {
-            rightListBorder.BorderBrush = Brushes.Transparent;
-            bottomListBorder.BorderBrush = Brushes.Transparent;
-            bufferBoxBorder.BorderBrush = transparentBrush;
+            rightListBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.RightListConfig.BorderBrush);
+            bottomListBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.BottomListConfig.BorderBrush);
+            bufferBoxBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.BufferBoxConfig.BorderBrush);
 
             switch (currentState)
             {
                 case State.Filter:
                     if (bottomList.Items.Count > 0)
                     {
-                        bottomListBorder.BorderBrush = activeBorderBrush;
+                        bottomListBorder.SetCurrentValue(
+                            Border.BorderBrushProperty,
+                            librarian.CurrentProfile.BottomListConfig.Accent);
                     }
                     break;
 
@@ -1225,12 +1345,16 @@ namespace navigationshurely
                     if (inputHandler.SearchResultsAvailable &&
                         rightList.Items.Count > 0)
                     {
-                        rightListBorder.BorderBrush = activeBorderBrush;
+                        rightListBorder.SetCurrentValue(
+                            Border.BorderBrushProperty,
+                            librarian.CurrentProfile.RightListConfig.Accent);
                     }
                     break;
 
                 case State.Query:
-                    bufferBoxBorder.BorderBrush = activeBorderBrush;
+                    bufferBoxBorder.SetCurrentValue(
+                        Border.BorderBrushProperty,
+                        librarian.CurrentProfile.BufferBoxConfig.Accent);
                     break;
             }
         }
@@ -1297,36 +1421,35 @@ namespace navigationshurely
 
         private void SetGuidedModeAppearance(State activeState, Brush activeCommandBrush)
         {
-            // Reset search-related highlights.
-            rightListBorder.BorderBrush = Brushes.Transparent;
-            bottomListBorder.BorderBrush = Brushes.Transparent;
-            searchBorder.BorderBrush = Brushes.Transparent;
+            rightListBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.RightListConfig.BorderBrush);
+            bottomListBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.BottomListConfig.BorderBrush);
+            searchBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.GuidedSearchBoxConfig.BorderBrush);
 
-            // Update mode indicator backgrounds.
-            bookModeIndicator.Background = activeState == State.B
-                ? activeCommandBrush
-                : normalBackgroundColor;
+            bookModeIndicator.SetCurrentValue(
+                Border.BackgroundProperty,
+                activeState == State.B ? activeCommandBrush : normalBackgroundColor);
+            chapterModeIndicator.SetCurrentValue(
+                Border.BackgroundProperty,
+                activeState == State.C ? activeCommandBrush : normalBackgroundColor);
+            verseModeIndicator.SetCurrentValue(
+                Border.BackgroundProperty,
+                activeState == State.V ? activeCommandBrush : normalBackgroundColor);
 
-            chapterModeIndicator.Background = activeState == State.C
-                ? activeCommandBrush
-                : normalBackgroundColor;
-
-            verseModeIndicator.Background = activeState == State.V
-                ? activeCommandBrush
-                : normalBackgroundColor;
-
-            // Update mode indicator borders.
-            bBorder.BorderBrush = activeState == State.B
-                ? activeBorderBrush
-                : normalBorderBrush;
-
-            cBorder.BorderBrush = activeState == State.C
-                ? activeBorderBrush
-                : normalBorderBrush;
-
-            vBorder.BorderBrush = activeState == State.V
-                ? activeBorderBrush
-                : normalBorderBrush;
+            bBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                activeState == State.B ? activeBorderBrush : normalBorderBrush);
+            cBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                activeState == State.C ? activeBorderBrush : normalBorderBrush);
+            vBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                activeState == State.V ? activeBorderBrush : normalBorderBrush);
         }
 
         private void UpdateGuidedSearchInterface(State currentState, string commandInfo, bool commandWasProcessedByNavigator)
@@ -1354,29 +1477,43 @@ namespace navigationshurely
             csBox.Text = string.Empty;
             vsBox.Text = string.Empty;
 
-            bookModeIndicator.Background = normalBackgroundColor;
-            chapterModeIndicator.Background = normalBackgroundColor;
-            verseModeIndicator.Background = normalBackgroundColor;
+            bookModeIndicator.SetCurrentValue(
+                Border.BackgroundProperty, normalBackgroundColor);
+            chapterModeIndicator.SetCurrentValue(
+                Border.BackgroundProperty, normalBackgroundColor);
+            verseModeIndicator.SetCurrentValue(
+                Border.BackgroundProperty, normalBackgroundColor);
 
-            bBorder.BorderBrush = normalBorderBrush;
-            cBorder.BorderBrush = normalBorderBrush;
-            vBorder.BorderBrush = normalBorderBrush;
+            bBorder.SetCurrentValue(
+                Border.BorderBrushProperty, normalBorderBrush);
+            cBorder.SetCurrentValue(
+                Border.BorderBrushProperty, normalBorderBrush);
+            vBorder.SetCurrentValue(
+                Border.BorderBrushProperty, normalBorderBrush);
 
             guidedLabel.Text = commandInfo;
-            guidedLabel.Background = GetCommandBrush(
-                commandWasProcessedByNavigator,
-                classic: true);
+            guidedLabel.SetCurrentValue(
+                TextBlock.BackgroundProperty,
+                GetCommandBrush(commandWasProcessedByNavigator, classic: true));
 
-            rightListBorder.BorderBrush = Brushes.Transparent;
-            bottomListBorder.BorderBrush = Brushes.Transparent;
-            searchBorder.BorderBrush = Brushes.Transparent;
+            rightListBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.RightListConfig.BorderBrush);
+            bottomListBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.BottomListConfig.BorderBrush);
+            searchBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                librarian.CurrentProfile.GuidedSearchBoxConfig.BorderBrush);
 
             switch (currentState)
             {
                 case State.Filter:
                     if (bottomList.Items.Count > 0)
                     {
-                        bottomListBorder.BorderBrush = activeBorderBrush;
+                        bottomListBorder.SetCurrentValue(
+                            Border.BorderBrushProperty,
+                            librarian.CurrentProfile.BottomListConfig.Accent);
                     }
                     break;
 
@@ -1384,12 +1521,16 @@ namespace navigationshurely
                     if (inputHandler.SearchResultsAvailable &&
                         rightList.Items.Count > 0)
                     {
-                        rightListBorder.BorderBrush = activeBorderBrush;
+                        rightListBorder.SetCurrentValue(
+                            Border.BorderBrushProperty,
+                            librarian.CurrentProfile.RightListConfig.Accent);
                     }
                     break;
 
                 default:
-                    searchBorder.BorderBrush = activeBorderBrush;
+                    searchBorder.SetCurrentValue(
+                        Border.BorderBrushProperty,
+                        librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
                     break;
             }
         }
@@ -1488,7 +1629,7 @@ namespace navigationshurely
                 return cachedCodes;
 
             string[] titles = Enumerable.Range(1, 66)
-                .Select(id => new Verse { BookId = id }.Title())
+                .Select(id => Verse.GetBookTitle(id, translationNumber))
                 .ToArray();
 
             string[] names = titles

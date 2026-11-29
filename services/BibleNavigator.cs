@@ -12,8 +12,21 @@ namespace navigationshurely.Services;
 
 public class BibleNavigator
 {
+    private const int PsalmsBookId = 19;
+    private const int FirstPsalmsChapter = 100;
+    private const int LastPsalmsChapter = 150;
+
+    private const int AdminUnlockBookId = 2; // Exodus
+    private const int AdminUnlockChapter = 28;
+    private const int AdminUnlockVerse = 17;
+    private const int AdminUnlockEnglishTranslationId = 2; // King James Version
+
     private readonly BibleDatabase _database;
-    private List<Verse> History;
+    private readonly record struct VerseKey(int BookId, int Chapter, int VerseNumber);
+
+    // History stores locations, not full bilingual Verse objects. The active
+    // CurrentVerse remains a separate UI wrapper with its own selection state.
+    private List<VerseKey> History;
     private int indexVisited;
     private int maxUndos = 100;
     // Search collections are always valid, even before the first search.
@@ -26,7 +39,7 @@ public class BibleNavigator
     private string searchQuery = string.Empty;
     private string searchPortion = string.Empty;
     private EntireCommandStatus validityCheck;
-    private Dictionary<int, Verse> markedVerses;
+    private Dictionary<int, VerseReference> markedVerses;
     private readonly AliasCatalogue _aliasCatalog;
 
     public event Action? HelpRequested;
@@ -44,7 +57,7 @@ public class BibleNavigator
 
     public BibleNavigator(
         BibleDatabase database,
-        Dictionary<int, Verse> markedVerses,
+        Dictionary<int, VerseReference> markedVerses,
         int defaultBook,
         int defaultChapter,
         int defaultVerse,
@@ -59,12 +72,15 @@ public class BibleNavigator
             defaultVerse)
             ?? throw new InvalidOperationException("Could not load last verse");
 
-        History = [CurrentVerse];
+        History = [new VerseKey(
+            CurrentVerse.BookId,
+            CurrentVerse.Chapter,
+            CurrentVerse.VerseNumber)];
 
         validityCheck = EntireCommandStatus.Valid;
         isGlobalUiVisible = true;
         searchQuery = string.Empty;
-        this.markedVerses = markedVerses;
+        this.markedVerses = markedVerses ?? new Dictionary<int, VerseReference>();
     }
 
     //==========================================================================================================================
@@ -142,8 +158,22 @@ public class BibleNavigator
                 break;
 
             case Direct.Absolute:
-                GoTo(CurrentVerse.BookId, command.Quantity, CurrentVerse.VerseNumber);
-                break;
+                {
+                    // Chapters 100 through 150 uniquely identify Psalms in this
+                    // Bible database. Treat those absolute chapter requests as a
+                    // direct route to Psalms even when another book is selected.
+                    int destinationBookId =
+                        command.Quantity >= FirstPsalmsChapter &&
+                        command.Quantity <= LastPsalmsChapter
+                            ? PsalmsBookId
+                            : CurrentVerse.BookId;
+
+                    GoTo(
+                        destinationBookId,
+                        command.Quantity,
+                        CurrentVerse.VerseNumber);
+                    break;
+                }
 
             default:
                 throw new ArgumentOutOfRangeException(
@@ -309,15 +339,43 @@ public class BibleNavigator
         return bookPart * 1000000 + chapterPart * 1000 + versePart;
     }
 
-    public Dictionary<int, Verse> BookMarks()
+    public Dictionary<int, VerseReference> BookMarks()
     {
         return markedVerses;
     }
 
     public void SetCurrentVerse(Verse verse)
     {
-        CurrentVerse = verse;
-        Visit(verse);
+        // Search results are location-only objects. Resolve full biblical data
+        // only when the result becomes the active verse.
+        if (!SetCurrentVerseAt(
+            verse.BookId,
+            verse.Chapter,
+            verse.VerseNumber))
+        {
+            throw new InvalidOperationException(
+                "The selected search result no longer exists in the database.");
+        }
+    }
+
+    private bool SetCurrentVerseAt(int bookId, int chapter, int verseNumber)
+    {
+        // A command that clamps or wraps back to the current location should
+        // not allocate another wrapper or touch SQLite/cache state.
+        if (CurrentVerse.BookId == bookId &&
+            CurrentVerse.Chapter == chapter &&
+            CurrentVerse.VerseNumber == verseNumber)
+        {
+            return true;
+        }
+
+        Verse? destination = _database.GetVerse(bookId, chapter, verseNumber);
+        if (destination == null)
+            return false;
+
+        CurrentVerse = destination;
+        Visit(CurrentVerse);
+        return true;
     }
 
     public bool SetCurrentVerseByAlias(string alias)
@@ -676,9 +734,10 @@ public class BibleNavigator
 
         if (userRequest.BookId.HasValue)
         {
-            Verse verse = new Verse { BookId = userRequest.BookId.Value };
             filters.Add(
-                $"Book: {verse.Title()}"
+                $"Book: {Verse.GetBookTitle(
+                    userRequest.BookId.Value,
+                    _database.TranslationNumber())}"
             );
         }
 
@@ -739,10 +798,9 @@ public class BibleNavigator
                 int chapter = (pair.Value / 1_000) % 1_000;
                 int verseNumber = pair.Value % 1_000;
 
-                string bookTitle = new Verse
-                {
-                    BookId = book
-                }.Title();
+                string bookTitle = Verse.GetBookTitle(
+                    book,
+                    _database.TranslationNumber());
 
                 return new AliasSuggestion
                 {
@@ -771,116 +829,32 @@ public class BibleNavigator
 
     private void NextVerse(int amount = 1)
     {
-        if (amount < 0)
-        {
-            PreviousVerse(-amount);
-            return;
-        }
-
-        var chapters = _database.GetChapters();
-
-        int chapterIndex = chapters.IndexOf(
-            (CurrentVerse.BookId, CurrentVerse.Chapter));
-
-        if (chapterIndex == -1)
-            throw new InvalidOperationException(
-                "Current chapter does not exist in the database.");
-
-        int currentVerse = CurrentVerse.VerseNumber;
-
-        for (int i = 0; i < amount; i++)
-        {
-            int maxVerse = _database.GetMaxVerse(
-                CurrentVerse.BookId,
-                CurrentVerse.Chapter);
-
-            if (currentVerse < maxVerse)
-            {
-                currentVerse++;
-            }
-            else
-            {
-                // End of chapter → next chapter
-                chapterIndex++;
-
-                // End of Bible → wrap to beginning
-                if (chapterIndex >= chapters.Count)
-                    chapterIndex = 0;
-
-                var nextChapter = chapters[chapterIndex];
-
-                CurrentVerse = _database.GetVerse(
-                    nextChapter.BookId,
-                    nextChapter.Chapter,
-                    1)!;
-
-                currentVerse = 1;
-                continue;
-            }
-
-            CurrentVerse = _database.GetVerse(
-                CurrentVerse.BookId,
-                CurrentVerse.Chapter,
-                currentVerse)!;
-        }
-        Visit(CurrentVerse);
+        MoveVerseBy(amount);
     }
 
     private void PreviousVerse(int amount = 1)
     {
-        if (amount < 0)
-        {
-            NextVerse(-amount);
+        MoveVerseBy(-(long)amount);
+    }
+
+    private void MoveVerseBy(long offset)
+    {
+        // A zero-distance command is a true no-op: it performs no database
+        // retrieval, creates no wrapper, and does not add duplicate history.
+        if (offset == 0)
             return;
-        }
 
-        var chapters = _database.GetChapters();
+        (int bookId, int chapter, int verseNumber) = _database.MoveVerse(
+            CurrentVerse.BookId,
+            CurrentVerse.Chapter,
+            CurrentVerse.VerseNumber,
+            offset);
 
-        int chapterIndex = chapters.IndexOf(
-            (CurrentVerse.BookId, CurrentVerse.Chapter));
-
-        if (chapterIndex == -1)
-            throw new InvalidOperationException(
-                "Current chapter does not exist in the database.");
-
-        int currentVerse = CurrentVerse.VerseNumber;
-
-        for (int i = 0; i < amount; i++)
+        if (!SetCurrentVerseAt(bookId, chapter, verseNumber))
         {
-            if (currentVerse > 1)
-            {
-                currentVerse--;
-            }
-            else
-            {
-                // Beginning of chapter → previous chapter
-                chapterIndex--;
-
-                // Beginning of Bible → wrap to end
-                if (chapterIndex < 0)
-                    chapterIndex = chapters.Count - 1;
-
-                var previousChapter = chapters[chapterIndex];
-
-                int maxVerse = _database.GetMaxVerse(
-                    previousChapter.BookId,
-                    previousChapter.Chapter);
-
-                CurrentVerse = _database.GetVerse(
-                    previousChapter.BookId,
-                    previousChapter.Chapter,
-                    maxVerse)!;
-
-                currentVerse = maxVerse;
-                continue;
-            }
-
-            CurrentVerse = _database.GetVerse(
-                CurrentVerse.BookId,
-                CurrentVerse.Chapter,
-                currentVerse)!;
+            throw new InvalidOperationException(
+                "The calculated destination verse does not exist in the database.");
         }
-        Visit(CurrentVerse);
     }
 
 
@@ -888,8 +862,11 @@ public class BibleNavigator
     // CHAPTER NAVIGATION
     // =========================================================
 
-    private void NextChapter(int amount = 1)
+    private void NextChapter(long amount = 1)
     {
+        if (amount == 0)
+            return;
+
         if (amount < 0)
         {
             PreviousChapter(-amount);
@@ -898,8 +875,9 @@ public class BibleNavigator
 
         var chapters = _database.GetChapters();
 
-        int index = chapters.IndexOf(
-            (CurrentVerse.BookId, CurrentVerse.Chapter));
+        int index = _database.GetChapterIndex(
+            CurrentVerse.BookId,
+            CurrentVerse.Chapter);
 
         if (index == -1)
             throw new InvalidOperationException(
@@ -917,16 +895,18 @@ public class BibleNavigator
             CurrentVerse.VerseNumber,
             maxVerse);
 
-        CurrentVerse = _database.GetVerse(
-            destination.BookId,
-            destination.Chapter,
-            verse)!;
-
-        Visit(CurrentVerse);
+        if (!SetCurrentVerseAt(destination.BookId, destination.Chapter, verse))
+        {
+            throw new InvalidOperationException(
+                "The destination chapter does not contain the requested verse.");
+        }
     }
 
-    private void PreviousChapter(int amount = 1)
+    private void PreviousChapter(long amount = 1)
     {
+        if (amount == 0)
+            return;
+
         if (amount < 0)
         {
             NextChapter(-amount);
@@ -935,8 +915,9 @@ public class BibleNavigator
 
         var chapters = _database.GetChapters();
 
-        int index = chapters.IndexOf(
-            (CurrentVerse.BookId, CurrentVerse.Chapter));
+        int index = _database.GetChapterIndex(
+            CurrentVerse.BookId,
+            CurrentVerse.Chapter);
 
         if (index == -1)
             throw new InvalidOperationException(
@@ -954,12 +935,11 @@ public class BibleNavigator
             CurrentVerse.VerseNumber,
             maxVerse);
 
-        CurrentVerse = _database.GetVerse(
-            destination.BookId,
-            destination.Chapter,
-            verse)!;
-
-        Visit(CurrentVerse);
+        if (!SetCurrentVerseAt(destination.BookId, destination.Chapter, verse))
+        {
+            throw new InvalidOperationException(
+                "The destination chapter does not contain the requested verse.");
+        }
     }
 
 
@@ -967,8 +947,11 @@ public class BibleNavigator
     // BOOK NAVIGATION
     // =========================================================
 
-    private void NextBook(int amount = 1)
+    private void NextBook(long amount = 1)
     {
+        if (amount == 0)
+            return;
+
         if (amount < 0)
         {
             PreviousBook(-amount);
@@ -977,7 +960,7 @@ public class BibleNavigator
 
         var books = _database.GetBookIds();
 
-        int index = books.IndexOf(CurrentVerse.BookId);
+        int index = _database.GetBookIndex(CurrentVerse.BookId);
 
         if (index == -1)
             throw new InvalidOperationException(
@@ -993,8 +976,11 @@ public class BibleNavigator
             CurrentVerse.VerseNumber);
     }
 
-    private void PreviousBook(int amount = 1)
+    private void PreviousBook(long amount = 1)
     {
+        if (amount == 0)
+            return;
+
         if (amount < 0)
         {
             NextBook(-amount);
@@ -1003,7 +989,7 @@ public class BibleNavigator
 
         var books = _database.GetBookIds();
 
-        int index = books.IndexOf(CurrentVerse.BookId);
+        int index = _database.GetBookIndex(CurrentVerse.BookId);
 
         if (index == -1)
             throw new InvalidOperationException(
@@ -1046,12 +1032,11 @@ public class BibleNavigator
             1,
             maxVerse);
 
-        CurrentVerse = _database.GetVerse(
-            bookId,
-            chapter,
-            verse)!;
-
-        Visit(CurrentVerse);
+        if (!SetCurrentVerseAt(bookId, chapter, verse))
+        {
+            throw new InvalidOperationException(
+                "The destination verse does not exist in the database.");
+        }
     }
 
     // =========================================================
@@ -1065,7 +1050,13 @@ public class BibleNavigator
             return;
         }
         indexVisited--;
-        CurrentVerse = History[indexVisited];
+        VerseKey location = History[indexVisited];
+        CurrentVerse = _database.GetVerse(
+            location.BookId,
+            location.Chapter,
+            location.VerseNumber)
+            ?? throw new InvalidOperationException(
+                "A verse in navigation history no longer exists.");
     }
 
     private void ForwardInTime()
@@ -1075,17 +1066,37 @@ public class BibleNavigator
             return;
         }
         indexVisited++;
-        CurrentVerse = History[indexVisited];
+        VerseKey location = History[indexVisited];
+        CurrentVerse = _database.GetVerse(
+            location.BookId,
+            location.Chapter,
+            location.VerseNumber)
+            ?? throw new InvalidOperationException(
+                "A verse in navigation history no longer exists.");
     }
 
     private void Visit(Verse verse)
     {
+        var location = new VerseKey(
+            verse.BookId,
+            verse.Chapter,
+            verse.VerseNumber);
+
+        // Avoid duplicate entries when a command resolves to the current
+        // location (for example, clamping an absolute request to this verse).
+        if (indexVisited >= 0 &&
+            indexVisited < History.Count &&
+            History[indexVisited] == location)
+        {
+            return;
+        }
+
         if (indexVisited < History.Count - 1)
         {
             History.RemoveRange(indexVisited + 1, History.Count - indexVisited - 1);
         }
 
-        History.Add(verse);
+        History.Add(location);
         while (History.Count > maxUndos)
         {
             History.RemoveAt(0);
@@ -1114,12 +1125,11 @@ public class BibleNavigator
             requestedVerse,
             maxVerse);
 
-        CurrentVerse = _database.GetVerse(
-            bookId,
-            chapter,
-            verse)!;
-
-        Visit(CurrentVerse);
+        if (!SetCurrentVerseAt(bookId, chapter, verse))
+        {
+            throw new InvalidOperationException(
+                "The destination verse does not exist in the database.");
+        }
     }
 
     private bool AliasPosition(int reference)
@@ -1128,26 +1138,22 @@ public class BibleNavigator
         int chapter = (reference / 1_000) % 1_000;
         int verse = reference % 1_000;
 
-        // Retrieve the actual Verse object from the active database.
-        Verse? destination = _database.GetVerse(book, chapter, verse);
-
-        if (destination == null)
-            return false;
-
-        // Update the current verse and record the navigation in history.
-        SetCurrentVerse(destination);
-
-        return true;
+        return SetCurrentVerseAt(book, chapter, verse);
     }
 
-    private static int WrapIndex(int index, int count)
+    private static int WrapIndex(long index, int count)
     {
-        return ((index % count) + count) % count;
+        return (int)(((index % count) + count) % count);
     }
 
     private void SetMarkVerse(int character)
     {
-        markedVerses[character] = CurrentVerse;
+        markedVerses[character] = new VerseReference
+        {
+            BookId = CurrentVerse.BookId,
+            Chapter = CurrentVerse.Chapter,
+            VerseNumber = CurrentVerse.VerseNumber
+        };
     }
 
     public Color CommandColor()
@@ -1168,10 +1174,16 @@ public class BibleNavigator
     private void TeleportToMarkVerse(int character)
     {
         character = character * -1;
-        if (markedVerses.TryGetValue(character, out Verse? hopefulVerse))
+        if (markedVerses.TryGetValue(character, out VerseReference? hopefulVerse))
         {
-            CurrentVerse = _database.GetVerse(hopefulVerse.BookId, hopefulVerse.Chapter, hopefulVerse.VerseNumber)!;
-            Visit(CurrentVerse);
+            if (!SetCurrentVerseAt(
+                hopefulVerse.BookId,
+                hopefulVerse.Chapter,
+                hopefulVerse.VerseNumber))
+            {
+                throw new InvalidOperationException(
+                    "The bookmarked verse no longer exists in the database.");
+            }
         }
         else
         {
@@ -1182,15 +1194,22 @@ public class BibleNavigator
 
     private void TranslationChange()
     {
+        // CurrentVerse already contains both immutable translations. Its Text
+        // and Title properties read the active translation dynamically, so a
+        // language switch does not need another database lookup or wrapper.
         _database.ChangeTranslation();
-        CurrentVerse = _database.GetVerse(CurrentVerse.BookId, CurrentVerse.Chapter, CurrentVerse.VerseNumber)!;
     }
 
-    public bool IsAllowed()
+    /// <summary>
+    /// Checks the verse/translation half of the one-time admin unlock.
+    /// Translation ID 2 is explicitly the English King James Version.
+    /// Linguist separately requires the exact submitted query "sudo -i".
+    /// </summary>
+    public bool IsAdminUnlockContextValid()
     {
-        return (CurrentVerse.BookId == 2 &&
-            CurrentVerse.Chapter == 28 &&
-            CurrentVerse.VerseNumber == 17 &&
-            _database.TranslationNumber() == 2);
+        return CurrentVerse.BookId == AdminUnlockBookId &&
+            CurrentVerse.Chapter == AdminUnlockChapter &&
+            CurrentVerse.VerseNumber == AdminUnlockVerse &&
+            _database.TranslationNumber() == AdminUnlockEnglishTranslationId;
     }
 }

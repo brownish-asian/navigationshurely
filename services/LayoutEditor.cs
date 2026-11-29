@@ -97,7 +97,9 @@ namespace navigationshurely.services
             }
 
             if (element is TextBlock textBlock)
+            {
                 _originalTextBlockBackgrounds.TryAdd(textBlock, textBlock.Background);
+            }
         }
 
         public void RegisterEditSurface(Controls control, FrameworkElement element)
@@ -249,8 +251,9 @@ namespace navigationshurely.services
             {
                 bool preserveAspectRatio =
                     LayoutManager.IsCorner(session.Handle.Value) &&
-                    !Keyboard.IsKeyDown(Key.LeftShift) &&
-                    !Keyboard.IsKeyDown(Key.RightShift);
+                    (session.Control == Controls.TitleBox ||
+                     (!Keyboard.IsKeyDown(Key.LeftShift) &&
+                      !Keyboard.IsKeyDown(Key.RightShift)));
 
                 (double minimumWidth, double minimumHeight) =
                     MinimumSize(session.Control);
@@ -279,10 +282,16 @@ namespace navigationshurely.services
 
                 // Preserve Auto dimensions while normalizing any explicit
                 // legacy size that exceeded the canvas bounds.
-                double width = double.IsNaN(session.StartConfig.Width)
+                // The title is content-sized, even when an older profile
+                // contains explicit dimensions from the previous Viewbox layout.
+                bool titleUsesNaturalSize = session.Control == Controls.TitleBox;
+
+                double width = titleUsesNaturalSize ||
+                               double.IsNaN(session.StartConfig.Width)
                     ? double.NaN
                     : moved.Width;
-                double height = double.IsNaN(session.StartConfig.Height)
+                double height = titleUsesNaturalSize ||
+                                double.IsNaN(session.StartConfig.Height)
                     ? double.NaN
                     : moved.Height;
 
@@ -365,8 +374,44 @@ namespace navigationshurely.services
                 FontScaleMinimum,
                 FontScaleMaximum);
 
-            if (session.Control is Controls.TitleBox
-                or Controls.TranslationBox
+            if (session.Control == Controls.TitleBox)
+            {
+                // A title is one-dimensional text, not a resizable viewport.
+                // Side handles scale from their own axis; corner handles scale
+                // uniformly (TitleBox corners always preserve aspect ratio).
+                if (session.Handle is LayoutResizeHandle handle)
+                {
+                    contentScale = handle switch
+                    {
+                        LayoutResizeHandle.East or LayoutResizeHandle.West => widthScale,
+                        LayoutResizeHandle.North or LayoutResizeHandle.South => heightScale,
+                        _ => contentScale
+                    };
+                }
+
+                contentScale = Math.Clamp(
+                    contentScale,
+                    FontScaleMinimum,
+                    FontScaleMaximum);
+
+                double titleFontSize = Math.Clamp(
+                    session.StartFontSize * contentScale,
+                    6,
+                    240);
+
+                // NaN restores WPF Auto sizing. The title can therefore grow
+                // horizontally to fit any reference without wrapping/clipping.
+                _shiftManager.SetLayout(
+                    session.Control,
+                    bounds.Left,
+                    bounds.Top,
+                    double.NaN,
+                    double.NaN,
+                    fontSize: titleFontSize);
+                return;
+            }
+
+            if (session.Control is Controls.TranslationBox
                 or Controls.FrequencyBox
                 or Controls.AliasBox
                 or Controls.ModeBox)
@@ -414,21 +459,24 @@ namespace navigationshurely.services
         {
             FrameworkElement element = _regions[control];
 
-            double width = double.IsNaN(config.Width)
+            bool titleUsesNaturalSize = control == Controls.TitleBox;
+
+            double width = titleUsesNaturalSize || double.IsNaN(config.Width)
                 ? ActualDimension(element.ActualWidth, element.DesiredSize.Width)
                 : config.Width;
 
-            double height = double.IsNaN(config.Height)
+            double height = titleUsesNaturalSize || double.IsNaN(config.Height)
                 ? ActualDimension(element.ActualHeight, element.DesiredSize.Height)
                 : config.Height;
 
             // A collapsed TextBlock has no ActualSize or DesiredSize. Keep a
             // usable edit rectangle for it rather than reducing its frame to
             // a one-pixel line. Visible Auto-sized text uses its real size.
-            if (element is TextBlock && width <= 1)
+            bool isTextRegion = element is TextBlock || control == Controls.TitleBox;
+            if (isTextRegion && width <= 1)
                 width = Math.Max(MinimumSize(control).Width, config.FontSize * 8);
 
-            if (element is TextBlock && height <= 1)
+            if (isTextRegion && height <= 1)
                 height = Math.Max(MinimumSize(control).Height, config.FontSize * 1.5);
 
             (double minimumWidth, double minimumHeight) = MinimumSize(control);
@@ -460,7 +508,8 @@ namespace navigationshurely.services
         {
             return control switch
             {
-                Controls.TitleBox => (120, 30),
+                // TitleBox has no viewport; its bounds follow its one-line text.
+                Controls.TitleBox => (1, 1),
                 Controls.TranslationBox => (90, 26),
                 Controls.FrequencyBox => (90, 24),
                 Controls.AliasBox => (160, 24),
@@ -504,8 +553,9 @@ namespace navigationshurely.services
             PlaceHandle(LayoutResizeHandle.SouthWest, bounds.Left, bounds.Bottom);
             PlaceHandle(LayoutResizeHandle.West, bounds.Left, bounds.Top + bounds.Height / 2);
 
-            _statusText.Text =
-                $"LAYOUT EDIT  |  {control}  |  Drag body: move  |  Corner: proportional  |  Shift: free resize  |  Esc: exit";
+            _statusText.Text = control == Controls.TitleBox
+                ? $"LAYOUT EDIT  |  {control}  |  Drag body: move  |  Resize: uniform text scaling  |  Esc: exit"
+                : $"LAYOUT EDIT  |  {control}  |  Drag body: move  |  Corner: proportional  |  Shift: free resize  |  Esc: exit";
         }
 
         private void PlaceHandle(

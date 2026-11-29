@@ -8,9 +8,38 @@ namespace BibleApp.Data;
 
 public class BibleDatabase
 {
+    private const int VerseCacheCapacity = 512;
+
     private readonly SqliteConnection _connection;
     private int translationNumber;
     private static BibleDatabase? databaseInstance;
+
+    // Verse content is immutable and shared. Verse is only a lightweight,
+    // per-consumer wrapper because its Selected property is mutable UI state.
+    private readonly Dictionary<VerseKey, LinkedListNode<VerseCacheEntry>> _verseCache = new();
+    private readonly LinkedList<VerseCacheEntry> _verseCacheLru = new();
+
+    // Bible structure is read-only for the lifetime of a translation. Load it
+    // in one covering-index query and reuse it for navigation and clamping.
+    private int _catalogTranslationNumber;
+    private List<ChapterInfo>? _chapterCatalog;
+    private List<(int BookId, int Chapter)>? _chapters;
+    private List<int>? _bookIds;
+    private Dictionary<(int BookId, int Chapter), int>? _chapterIndexes;
+    private Dictionary<(int BookId, int Chapter), int>? _maxVerses;
+    private Dictionary<int, int>? _maxChapters;
+    private long _totalVerseCount;
+
+    private readonly record struct VerseKey(int BookId, int Chapter, int VerseNumber);
+
+    private sealed record VerseCacheEntry(VerseKey Key, VerseData Data);
+
+    private sealed record ChapterInfo(
+        int BookId,
+        int Chapter,
+        int MaxVerse,
+        long FirstVerseIndex);
+
 
     private BibleDatabase(string databasePath)
     {
@@ -23,8 +52,11 @@ public class BibleDatabase
     {
         if (databaseInstance == null)
         {
-            databaseInstance = new BibleDatabase(Path.Combine(AppContext.BaseDirectory,"data","bible.db")) ;
+            databaseInstance = new BibleDatabase(Path.Combine(AppContext.BaseDirectory, "data", "bible.db"));
         }
+
+        if (databaseInstance.translationNumber != translationNumber)
+            databaseInstance.InvalidateChapterCatalog();
 
         databaseInstance.translationNumber = translationNumber;
         return databaseInstance;
@@ -63,6 +95,10 @@ public class BibleDatabase
             translationNumber = 2;
         else if (translationNumber == 2)
             translationNumber = 1;
+
+        // Keep the verse-data cache: it contains both translations. Only the
+        // structural catalogue is keyed to the active translation.
+        InvalidateChapterCatalog();
     }
 
     // ---------------------------------------------------------
@@ -101,177 +137,293 @@ public class BibleDatabase
 
     public Verse? GetVerse(int bookId, int chapter, int verseNumber)
     {
-        using var command = _connection.CreateCommand();
+        VerseData? data = GetVerseData(bookId, chapter, verseNumber);
+        return data == null ? null : new Verse(data);
+    }
 
-        // Do not filter by TranslationId here. We want both translation rows
-        // so the returned Verse has both TagalogText and EnglishText.
+    private VerseData? GetVerseData(int bookId, int chapter, int verseNumber)
+    {
+        var key = new VerseKey(bookId, chapter, verseNumber);
+
+        if (_verseCache.TryGetValue(key, out LinkedListNode<VerseCacheEntry>? cached) &&
+            cached != null)
+        {
+            _verseCacheLru.Remove(cached);
+            _verseCacheLru.AddFirst(cached);
+            return cached.Value.Data;
+        }
+
+        // TranslationId is part of the table's composite primary key. Naming
+        // both IDs allows SQLite to perform two exact primary-key seeks rather
+        // than scanning the entire table to aggregate the two matching rows.
+        using var command = _connection.CreateCommand();
         command.CommandText = """
-            SELECT
-                BookId,
-                Chapter,
-                Verse,
-                MAX(CASE WHEN TranslationId = 1 THEN Text END),
-                MAX(CASE WHEN TranslationId = 2 THEN Text END)
+            SELECT TranslationId, Text
             FROM Verses
-            WHERE BookId = $bookId
+            WHERE TranslationId IN (1, 2)
+              AND BookId = $bookId
               AND Chapter = $chapter
               AND Verse = $verse
-            GROUP BY BookId, Chapter, Verse;
+            ORDER BY TranslationId;
             """;
 
         command.Parameters.AddWithValue("$bookId", bookId);
         command.Parameters.AddWithValue("$chapter", chapter);
         command.Parameters.AddWithValue("$verse", verseNumber);
 
-        using var reader = command.ExecuteReader();
+        string? tagalogText = null;
+        string? englishText = null;
 
-        if (!reader.Read())
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                int translationId = reader.GetInt32(0);
+                string text = reader.GetString(1);
+
+                if (translationId == 1)
+                    tagalogText = text;
+                else if (translationId == 2)
+                    englishText = text;
+            }
+        }
+
+        // A location is considered valid when at least one translation exists.
+        if (tagalogText == null && englishText == null)
             return null;
 
-        return new Verse
-        {
-            BookId = reader.GetInt32(0),
-            Chapter = reader.GetInt32(1),
-            VerseNumber = reader.GetInt32(2),
-            TagalogText = reader.IsDBNull(3) ? "" : reader.GetString(3),
-            EnglishText = reader.IsDBNull(4) ? "" : reader.GetString(4)
-        };
+        var data = new VerseData(
+            bookId,
+            chapter,
+            verseNumber,
+            tagalogText ?? string.Empty,
+            englishText ?? string.Empty);
+
+        AddVerseToCache(key, data);
+        return data;
+    }
+
+    private void AddVerseToCache(VerseKey key, VerseData data)
+    {
+        var node = new LinkedListNode<VerseCacheEntry>(
+            new VerseCacheEntry(key, data));
+
+        _verseCacheLru.AddFirst(node);
+        _verseCache[key] = node;
+
+        if (_verseCache.Count <= VerseCacheCapacity)
+            return;
+
+        LinkedListNode<VerseCacheEntry>? leastRecentlyUsed = _verseCacheLru.Last;
+        if (leastRecentlyUsed == null)
+            return;
+
+        _verseCacheLru.RemoveLast();
+        _verseCache.Remove(leastRecentlyUsed.Value.Key);
     }
 
     // ---------------------------------------------------------
     // BOOKS
     // ---------------------------------------------------------
 
-    public List<int> GetBookIds()
+    public IReadOnlyList<int> GetBookIds()
     {
-        using var command = _connection.CreateCommand();
-
-        command.CommandText = """
-            SELECT DISTINCT BookId
-            FROM Verses
-            WHERE TranslationId = $translationId
-            ORDER BY BookId;
-            """;
-
-        command.Parameters.AddWithValue("$translationId", translationNumber);
-
-        using var reader = command.ExecuteReader();
-
-        var books = new List<int>();
-
-        while (reader.Read())
-        {
-            books.Add(reader.GetInt32(0));
-        }
-
-        return books;
+        EnsureChapterCatalog();
+        return _bookIds!;
     }
 
     // ---------------------------------------------------------
     // CHAPTERS
     // ---------------------------------------------------------
 
-    public List<(int BookId, int Chapter)> GetChapters()
+    public IReadOnlyList<(int BookId, int Chapter)> GetChapters()
     {
-        using var command = _connection.CreateCommand();
+        EnsureChapterCatalog();
+        return _chapters!;
+    }
 
-        command.CommandText = """
-            SELECT DISTINCT BookId, Chapter
-            FROM Verses
-            WHERE TranslationId = $translationId
-            ORDER BY BookId, Chapter;
-            """;
+    public int GetChapterIndex(int bookId, int chapter)
+    {
+        EnsureChapterCatalog();
+        return _chapterIndexes!.TryGetValue((bookId, chapter), out int index)
+            ? index
+            : -1;
+    }
 
-        command.Parameters.AddWithValue("$translationId", translationNumber);
-
-        using var reader = command.ExecuteReader();
-
-        var chapters = new List<(int BookId, int Chapter)>();
-
-        while (reader.Read())
-        {
-            chapters.Add((
-                reader.GetInt32(0),
-                reader.GetInt32(1)
-            ));
-        }
-
-        return chapters;
+    public int GetBookIndex(int bookId)
+    {
+        EnsureChapterCatalog();
+        return _bookIds!.IndexOf(bookId);
     }
 
     // ---------------------------------------------------------
-    // VERSES
+    // VERSE COUNTS / DESTINATION COORDINATES
     // ---------------------------------------------------------
 
     public int GetMaxVerse(int bookId, int chapter)
     {
-        using var command = _connection.CreateCommand();
-
-        command.CommandText = """
-            SELECT MAX(Verse)
-            FROM Verses
-            WHERE TranslationId = $translationId
-              AND BookId = $bookId
-              AND Chapter = $chapter;
-            """;
-
-        command.Parameters.AddWithValue("$translationId", translationNumber);
-        command.Parameters.AddWithValue("$bookId", bookId);
-        command.Parameters.AddWithValue("$chapter", chapter);
-
-        var result = command.ExecuteScalar();
-
-        if (result == null || result == DBNull.Value)
-            return 0;
-
-        return Convert.ToInt32(result);
+        EnsureChapterCatalog();
+        return _maxVerses!.TryGetValue((bookId, chapter), out int maxVerse)
+            ? maxVerse
+            : 0;
     }
 
     public int GetMaxChapter(int bookId)
     {
-        using var command = _connection.CreateCommand();
+        EnsureChapterCatalog();
+        return _maxChapters!.TryGetValue(bookId, out int maxChapter)
+            ? maxChapter
+            : 0;
+    }
 
+    /// <summary>
+    /// Calculates a verse destination by ordinal position in the Bible. This
+    /// preserves chapter/book wrapping without loading every intermediate verse.
+    /// </summary>
+    public (int BookId, int Chapter, int VerseNumber) MoveVerse(
+        int bookId,
+        int chapter,
+        int verseNumber,
+        long offset)
+    {
+        EnsureChapterCatalog();
+
+        if (_totalVerseCount == 0)
+            throw new InvalidOperationException("The Bible database contains no verses.");
+
+        int chapterIndex = GetChapterIndex(bookId, chapter);
+        if (chapterIndex < 0)
+            throw new InvalidOperationException(
+                "Current chapter does not exist in the database.");
+
+        ChapterInfo currentChapter = _chapterCatalog![chapterIndex];
+        int clampedVerse = Math.Clamp(verseNumber, 1, currentChapter.MaxVerse);
+
+        long currentOrdinal = currentChapter.FirstVerseIndex + clampedVerse - 1;
+        long normalizedOffset = offset % _totalVerseCount;
+        long destinationOrdinal = ((currentOrdinal + normalizedOffset) % _totalVerseCount
+            + _totalVerseCount) % _totalVerseCount;
+
+        int low = 0;
+        int high = _chapterCatalog.Count - 1;
+
+        while (low <= high)
+        {
+            int middle = low + ((high - low) / 2);
+            ChapterInfo candidate = _chapterCatalog[middle];
+            long endExclusive = candidate.FirstVerseIndex + candidate.MaxVerse;
+
+            if (destinationOrdinal < candidate.FirstVerseIndex)
+                high = middle - 1;
+            else if (destinationOrdinal >= endExclusive)
+                low = middle + 1;
+            else
+            {
+                int destinationVerse = (int)(
+                    destinationOrdinal - candidate.FirstVerseIndex + 1);
+
+                return (
+                    candidate.BookId,
+                    candidate.Chapter,
+                    destinationVerse);
+            }
+        }
+
+        throw new InvalidOperationException(
+            "Could not resolve the destination verse in the chapter catalogue.");
+    }
+
+    private void EnsureChapterCatalog()
+    {
+        if (_chapterCatalog != null &&
+            _catalogTranslationNumber == translationNumber)
+        {
+            return;
+        }
+
+        var chapterCatalog = new List<ChapterInfo>(1200);
+        var chapters = new List<(int BookId, int Chapter)>(1200);
+        var books = new List<int>(66);
+        var chapterIndexes = new Dictionary<(int BookId, int Chapter), int>(1200);
+        var maxVerses = new Dictionary<(int BookId, int Chapter), int>(1200);
+        var maxChapters = new Dictionary<int, int>(66);
+
+        using var command = _connection.CreateCommand();
         command.CommandText = """
-            SELECT MAX(Chapter)
+            SELECT BookId, Chapter, MAX(Verse)
             FROM Verses
             WHERE TranslationId = $translationId
-              AND BookId = $bookId;
+            GROUP BY BookId, Chapter
+            ORDER BY BookId, Chapter;
             """;
-
         command.Parameters.AddWithValue("$translationId", translationNumber);
-        command.Parameters.AddWithValue("$bookId", bookId);
 
-        var result = command.ExecuteScalar();
+        long firstVerseIndex = 0;
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                int bookId = reader.GetInt32(0);
+                int chapter = reader.GetInt32(1);
+                int maxVerse = reader.GetInt32(2);
+                int index = chapterCatalog.Count;
 
-        if (result == null || result == DBNull.Value)
-            return 0;
+                if (!maxChapters.ContainsKey(bookId))
+                    books.Add(bookId);
 
-        return Convert.ToInt32(result);
+                chapters.Add((bookId, chapter));
+                chapterIndexes[(bookId, chapter)] = index;
+                maxVerses[(bookId, chapter)] = maxVerse;
+                maxChapters[bookId] = chapter;
+                chapterCatalog.Add(new ChapterInfo(
+                    bookId,
+                    chapter,
+                    maxVerse,
+                    firstVerseIndex));
+
+                firstVerseIndex += maxVerse;
+            }
+        }
+
+        _chapterCatalog = chapterCatalog;
+        _chapters = chapters;
+        _bookIds = books;
+        _chapterIndexes = chapterIndexes;
+        _maxVerses = maxVerses;
+        _maxChapters = maxChapters;
+        _totalVerseCount = firstVerseIndex;
+        _catalogTranslationNumber = translationNumber;
+    }
+
+    private void InvalidateChapterCatalog()
+    {
+        _catalogTranslationNumber = 0;
+        _chapterCatalog = null;
+        _chapters = null;
+        _bookIds = null;
+        _chapterIndexes = null;
+        _maxVerses = null;
+        _maxChapters = null;
+        _totalVerseCount = 0;
     }
 
     // ---------------------------------------------------------
     // SEARCHING
     // ---------------------------------------------------------
 
-    private List<Verse> ReadSearchResults(SqliteCommand command)
+    private static Verse CreateSearchLocation(
+        int bookId,
+        int chapter,
+        int verseNumber)
     {
-        using var reader = command.ExecuteReader();
-
-        var results = new List<Verse>();
-
-        while (reader.Read())
+        // Search results only need a location and their own selection state.
+        // Full bilingual content is loaded when a result becomes CurrentVerse.
+        return new Verse
         {
-            results.Add(new Verse
-            {
-                BookId = reader.GetInt32(0),
-                Chapter = reader.GetInt32(1),
-                VerseNumber = reader.GetInt32(2),
-                TagalogText = reader.IsDBNull(3) ? "" : reader.GetString(3),
-                EnglishText = reader.IsDBNull(4) ? "" : reader.GetString(4)
-            });
-        }
-
-        return results;
+            BookId = bookId,
+            Chapter = chapter,
+            VerseNumber = verseNumber
+        };
     }
 
     private static string[] GetSearchWords(string searchText)
@@ -303,19 +455,23 @@ public class BibleDatabase
         return searchTranslationId;
     }
 
-    private List<Verse> SearchCandidates(SearchRequest request, string[] words, int searchTranslationId)
+    private SqliteCommand CreateSearchCommand(
+        SearchRequest request,
+        string[] words,
+        int searchTranslationId,
+        bool includeText)
     {
-        using var command = _connection.CreateCommand();
+        var command = _connection.CreateCommand();
 
         var conditions = new List<string>
-    {
-        "TranslationId = $translationId"
-    };
+        {
+            "TranslationId = $translationId"
+        };
 
         command.Parameters.AddWithValue("$translationId", searchTranslationId);
 
-        // Search only the requested translation.
-        // Every word must occur somewhere in the verse.
+        // Search only the requested translation. Every word must occur
+        // somewhere in the selected verse text.
         for (int i = 0; i < words.Length; i++)
         {
             string parameterName = $"$word{i}";
@@ -335,57 +491,81 @@ public class BibleDatabase
 
         AddLocationConditions(command, conditions, request);
 
-        // First find matching verse locations.
-        // Then retrieve each translation using the complete primary key.
+        // Search returns only coordinates unless strict ordering needs the
+        // matching text for its in-memory positional check. No second join is
+        // needed to retrieve both translations for every search hit.
+        string selectedColumns = includeText
+            ? "BookId, Chapter, Verse, Text"
+            : "BookId, Chapter, Verse";
+
         command.CommandText = $"""
-        WITH MatchingVerses AS
-        (
-            SELECT BookId, Chapter, Verse
+            SELECT {selectedColumns}
             FROM Verses
             WHERE {string.Join(" AND ", conditions)}
-        )
-        SELECT
-            m.BookId,
-            m.Chapter,
-            m.Verse,
-            t.Text AS TagalogText,
-            e.Text AS EnglishText
-        FROM MatchingVerses AS m
-        LEFT JOIN Verses AS t
-            ON t.TranslationId = 1
-           AND t.BookId = m.BookId
-           AND t.Chapter = m.Chapter
-           AND t.Verse = m.Verse
-        LEFT JOIN Verses AS e
-            ON e.TranslationId = 2
-           AND e.BookId = m.BookId
-           AND e.Chapter = m.Chapter
-           AND e.Verse = m.Verse
-        ORDER BY m.BookId, m.Chapter, m.Verse;
-        """;
+            ORDER BY BookId, Chapter, Verse;
+            """;
 
-        return ReadSearchResults(command);
+        return command;
     }
 
-    private List<Verse> SearchAnyOrder(SearchRequest request, string[] words, int searchTranslationId)
+    private List<Verse> SearchAnyOrder(
+        SearchRequest request,
+        string[] words,
+        int searchTranslationId)
     {
-        // SearchCandidates adds one condition per word, so every word must
-        // occur somewhere in the selected translation of the verse.
-        return SearchCandidates(request, words, searchTranslationId);
+        using var command = CreateSearchCommand(
+            request,
+            words,
+            searchTranslationId,
+            includeText: false);
+        using var reader = command.ExecuteReader();
+
+        var results = new List<Verse>();
+        while (reader.Read())
+        {
+            results.Add(CreateSearchLocation(
+                reader.GetInt32(0),
+                reader.GetInt32(1),
+                reader.GetInt32(2)));
+        }
+
+        return results;
     }
 
-    private List<Verse> SearchStrictOrder(SearchRequest request, string[] words, int searchTranslationId)
+    private List<Verse> SearchStrictOrder(
+        SearchRequest request,
+        string[] words,
+        int searchTranslationId)
     {
-        // First retrieve verses containing every word. Then check their order
-        // in C#, because SQL's individual word checks do not enforce ordering.
-        List<Verse> candidates = SearchCandidates(request, words, searchTranslationId);
+        // SQL narrows the result to verses containing every word. Only the
+        // selected translation's text is read, one row at a time, for the
+        // ordering check. It is not retained in the returned search results.
+        using var command = CreateSearchCommand(
+            request,
+            words,
+            searchTranslationId,
+            includeText: true);
+        using var reader = command.ExecuteReader();
 
-        return candidates
-            .Where(verse => WordsAppearInOrder(
-                searchTranslationId == 1 ? verse.TagalogText : verse.EnglishText,
+        var results = new List<Verse>();
+        while (reader.Read())
+        {
+            string searchText = reader.GetString(3);
+            if (!WordsAppearInOrder(
+                searchText,
                 words,
                 request.CaseSensitive))
-            .ToList();
+            {
+                continue;
+            }
+
+            results.Add(CreateSearchLocation(
+                reader.GetInt32(0),
+                reader.GetInt32(1),
+                reader.GetInt32(2)));
+        }
+
+        return results;
     }
 
     private static bool WordsAppearInOrder(string text, string[] words, bool caseSensitive)

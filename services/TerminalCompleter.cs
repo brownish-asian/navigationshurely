@@ -53,7 +53,10 @@ namespace navigationshurely.services
 
             "profiles",
             "mkprofile",
-            "useprofile"
+            "useprofile",
+            "reset",
+            "colour",
+            "color"
         };
 
         private static readonly Dictionary<string, string[]> Options = new()
@@ -76,6 +79,21 @@ namespace navigationshurely.services
             ["shift"] = new[]
             {
                 "--dx", "--dy"
+            },
+
+            ["reset"] = new[]
+            {
+                "--all"
+            },
+
+            ["colour"] = new[]
+            {
+                "--foreground", "--background", "--border", "--accent"
+            },
+
+            ["color"] = new[]
+            {
+                "--foreground", "--background", "--border", "--accent"
             },
 
             ["rm"] = new[]
@@ -203,18 +221,28 @@ namespace navigationshurely.services
             string commandName =
                 currentCommand[0].Value.ToLowerInvariant();
 
-            // Complete profile names after useprofile.
-            if (commandName == "useprofile" &&
-                currentCommand.Count == 1)
+            // Complete profile names after useprofile or reset.
+            if ((commandName == "useprofile" || commandName == "reset") &&
+                currentCommand.Count == 1 &&
+                !prefix.StartsWith("-", StringComparison.Ordinal))
             {
-                return _librarian
+                var profiles = _librarian
                     .CompleteProfiles(prefix)
                     .Select(profile => FormatCandidate(profile, quote))
                     .ToList();
+
+                if (commandName == "reset" &&
+                    "--all".StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    profiles.Insert(0, FormatCandidate("--all", quote));
+                }
+
+                return profiles;
             }
 
-            // Complete Controls enum names after pstn or shift.
-            if ((commandName == "pstn" || commandName == "shift") &&
+            // Complete Controls enum names after positioning and colour commands.
+            if ((commandName == "pstn" || commandName == "shift" ||
+                 commandName == "colour" || commandName == "color") &&
                 currentCommand.Count == 1 &&
                 !prefix.StartsWith("-", StringComparison.Ordinal))
             {

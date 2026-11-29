@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Windows;
+using System.Windows.Media;
 
 namespace navigationshurely.terminal
 {
@@ -22,6 +23,15 @@ namespace navigationshurely.terminal
         private double _contentScale = 1;
 
         private Visibility _visibility = Visibility.Visible;
+        private System.Windows.TextAlignment _textAlignment =
+            System.Windows.TextAlignment.Left;
+
+        // Colours are stored as frozen solid brushes so they can be bound
+        // directly to WPF controls and safely represented in the .config file.
+        private Brush _foreground = Brushes.White;
+        private Brush _background = Brushes.Transparent;
+        private Brush _borderBrush = Brushes.Transparent;
+        private Brush _accent = Brushes.White;
 
         public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -124,6 +134,62 @@ namespace navigationshurely.terminal
             }
         }
 
+        /// <summary>
+        /// Alignment of text inside a control. The title box defaults to Left,
+        /// but profiles can choose Center, Right or Justify when repositioned.
+        /// </summary>
+        public System.Windows.TextAlignment TextAlignment
+        {
+            get => _textAlignment;
+            set
+            {
+                if (!Enum.IsDefined(
+                    typeof(System.Windows.TextAlignment),
+                    value))
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(TextAlignment));
+                }
+
+                SetField(ref _textAlignment, value);
+            }
+        }
+
+        public Brush Foreground
+        {
+            get => _foreground;
+            set => SetField(
+                ref _foreground,
+                PrepareBrush(value, nameof(Foreground)));
+        }
+
+        public Brush Background
+        {
+            get => _background;
+            set => SetField(
+                ref _background,
+                PrepareBrush(value, nameof(Background)));
+        }
+
+        public Brush BorderBrush
+        {
+            get => _borderBrush;
+            set => SetField(
+                ref _borderBrush,
+                PrepareBrush(value, nameof(BorderBrush)));
+        }
+
+        /// <summary>
+        /// Secondary/highlight colour used by list shortcuts and active UI states.
+        /// </summary>
+        public Brush Accent
+        {
+            get => _accent;
+            set => SetField(
+                ref _accent,
+                PrepareBrush(value, nameof(Accent)));
+        }
+
         // Retained for compatibility with the previous Config format.
         public int Size
         {
@@ -143,12 +209,14 @@ namespace navigationshurely.terminal
                     _left = 96;
                     _top = 90;
                     _fontSize = 70;
+                    _foreground = Brushes.White;
                     break;
 
                 case Controls.TranslationBox:
                     _left = 96;
                     _top = 162;
                     _fontSize = 40;
+                    _foreground = ParseBrush("#FFEEFF36", nameof(Foreground));
                     break;
 
                 case Controls.FrequencyBox:
@@ -156,6 +224,7 @@ namespace navigationshurely.terminal
                     _top = 990;
                     _width = 340;
                     _fontSize = 17;
+                    _foreground = ParseBrush("#FF9FCBDF", nameof(Foreground));
                     break;
 
                 case Controls.AliasBox:
@@ -163,6 +232,7 @@ namespace navigationshurely.terminal
                     _top = 1030;
                     _width = 1920;
                     _fontSize = 17;
+                    _foreground = ParseBrush("#FF54C8FF", nameof(Foreground));
                     break;
 
                 case Controls.ModeBox:
@@ -170,6 +240,7 @@ namespace navigationshurely.terminal
                     _top = 1022;
                     _width = 300;
                     _fontSize = 24;
+                    _foreground = Brushes.White;
                     break;
 
                 case Controls.VerseBox:
@@ -177,6 +248,7 @@ namespace navigationshurely.terminal
                     _top = 230;
                     _width = 1728;
                     _height = 800;
+                    _foreground = Brushes.White;
                     break;
 
                 case Controls.GuidedHud:
@@ -184,6 +256,10 @@ namespace navigationshurely.terminal
                     _top = 990;
                     _width = 400;
                     _height = 90;
+                    _foreground = Brushes.White;
+                    _background = ParseBrush("#55071320", nameof(Background));
+                    _borderBrush = ParseBrush("#68788C", nameof(BorderBrush));
+                    _accent = ParseBrush("#E5B94F", nameof(Accent));
                     break;
 
                 case Controls.RightList:
@@ -191,6 +267,10 @@ namespace navigationshurely.terminal
                     _top = 173;
                     _width = 90;
                     _height = 827;
+                    _foreground = ParseBrush("#F1F5F9", nameof(Foreground));
+                    _background = ParseBrush("#B30B0F16", nameof(Background));
+                    _borderBrush = Brushes.Transparent;
+                    _accent = ParseBrush("#FFEEFF36", nameof(Accent));
                     break;
 
                 case Controls.BottomList:
@@ -202,6 +282,38 @@ namespace navigationshurely.terminal
                     // 58 units covers the ListView maximum plus Border chrome.
                     _width = double.NaN;
                     _height = 58;
+                    _foreground = ParseBrush("#F1F5F9", nameof(Foreground));
+                    _background = ParseBrush("#B30B0F16", nameof(Background));
+                    _borderBrush = Brushes.Transparent;
+                    _accent = ParseBrush("#FFEEFF36", nameof(Accent));
+                    break;
+
+                case Controls.GuidedSearchBox:
+                    _foreground = Brushes.Black;
+                    _background = Brushes.Transparent;
+                    _borderBrush = Brushes.Transparent;
+                    _accent = ParseBrush("#E5B94F", nameof(Accent));
+                    break;
+
+                case Controls.BufferBox:
+                    _foreground = ParseBrush("#182126", nameof(Foreground));
+                    _background = Brushes.Transparent;
+                    _borderBrush = ParseBrush("#20FFFFFF", nameof(BorderBrush));
+                    _accent = ParseBrush("#E5B94F", nameof(Accent));
+                    break;
+
+                case Controls.Terminal:
+                    _foreground = Brushes.White;
+                    _background = ParseBrush("#2E2E2E", nameof(Background));
+                    _borderBrush = ParseBrush("#6B6B6A", nameof(BorderBrush));
+                    _accent = ParseBrush("#FF54C8FF", nameof(Accent));
+                    break;
+
+                case Controls.EnterBox:
+                    _foreground = Brushes.White;
+                    _background = Brushes.Transparent;
+                    _borderBrush = Brushes.Transparent;
+                    _accent = Brushes.White;
                     break;
             }
         }
@@ -224,6 +336,11 @@ namespace navigationshurely.terminal
                     $"FontSize={FormatNumber(FontSize)}\n" +
                     $"ContentScale={FormatNumber(ContentScale)}\n" +
                     $"Visibility={Visibility}\n" +
+                    $"TextAlignment={TextAlignment}\n" +
+                    $"Foreground={FormatBrush(Foreground)}\n" +
+                    $"Background={FormatBrush(Background)}\n" +
+                    $"BorderBrush={FormatBrush(BorderBrush)}\n" +
+                    $"Accent={FormatBrush(Accent)}\n" +
                     $"Size={Size}";
             }
         }
@@ -315,6 +432,11 @@ namespace navigationshurely.terminal
             double newContentScale = ContentScale;
 
             Visibility newVisibility = Visibility;
+            System.Windows.TextAlignment newTextAlignment = TextAlignment;
+            Brush newForeground = Foreground;
+            Brush newBackground = Background;
+            Brush newBorderBrush = BorderBrush;
+            Brush newAccent = Accent;
             int newSize = Size;
 
             if (string.IsNullOrWhiteSpace(info))
@@ -328,6 +450,11 @@ namespace navigationshurely.terminal
                 FontSize = defaults.FontSize;
                 ContentScale = defaults.ContentScale;
                 Visibility = defaults.Visibility;
+                TextAlignment = defaults.TextAlignment;
+                Foreground = defaults.Foreground;
+                Background = defaults.Background;
+                BorderBrush = defaults.BorderBrush;
+                Accent = defaults.Accent;
                 Size = defaults.Size;
 
                 return;
@@ -400,6 +527,28 @@ namespace navigationshurely.terminal
                         newVisibility = ParseVisibility(value);
                         break;
 
+                    case "textalignment":
+                    case "textalign":
+                        newTextAlignment = ParseTextAlignment(value);
+                        break;
+
+                    case "foreground":
+                        newForeground = ParseBrush(value, key);
+                        break;
+
+                    case "background":
+                        newBackground = ParseBrush(value, key);
+                        break;
+
+                    case "border":
+                    case "borderbrush":
+                        newBorderBrush = ParseBrush(value, key);
+                        break;
+
+                    case "accent":
+                        newAccent = ParseBrush(value, key);
+                        break;
+
                     // Legacy property.
                     case "size":
                         newSize = ParseInteger(key, value);
@@ -419,7 +568,58 @@ namespace navigationshurely.terminal
             FontSize = newFontSize;
             ContentScale = newContentScale;
             Visibility = newVisibility;
+            TextAlignment = newTextAlignment;
+            Foreground = newForeground;
+            Background = newBackground;
+            BorderBrush = newBorderBrush;
+            Accent = newAccent;
             Size = newSize;
+        }
+
+        /// <summary>
+        /// Changes one or more colours as a single validated operation.
+        /// Every supplied value is parsed before any property is committed.
+        /// </summary>
+        public void SetColours(
+            string? foreground = null,
+            string? background = null,
+            string? borderBrush = null,
+            string? accent = null)
+        {
+            if (foreground == null && background == null &&
+                borderBrush == null && accent == null)
+            {
+                throw new ArgumentException(
+                    "At least one colour must be supplied.");
+            }
+
+            Brush? parsedForeground = foreground == null
+                ? null
+                : ParseBrush(foreground, nameof(Foreground));
+
+            Brush? parsedBackground = background == null
+                ? null
+                : ParseBrush(background, nameof(Background));
+
+            Brush? parsedBorderBrush = borderBrush == null
+                ? null
+                : ParseBrush(borderBrush, nameof(BorderBrush));
+
+            Brush? parsedAccent = accent == null
+                ? null
+                : ParseBrush(accent, nameof(Accent));
+
+            if (parsedForeground != null)
+                Foreground = parsedForeground;
+
+            if (parsedBackground != null)
+                Background = parsedBackground;
+
+            if (parsedBorderBrush != null)
+                BorderBrush = parsedBorderBrush;
+
+            if (parsedAccent != null)
+                Accent = parsedAccent;
         }
 
         public void SetValue(string property, string value)
@@ -455,6 +655,28 @@ namespace navigationshurely.terminal
 
                 case "visibility":
                     Visibility = ParseVisibility(value);
+                    break;
+
+                case "textalignment":
+                case "textalign":
+                    TextAlignment = ParseTextAlignment(value);
+                    break;
+
+                case "foreground":
+                    Foreground = ParseBrush(value, property);
+                    break;
+
+                case "background":
+                    Background = ParseBrush(value, property);
+                    break;
+
+                case "border":
+                case "borderbrush":
+                    BorderBrush = ParseBrush(value, property);
+                    break;
+
+                case "accent":
+                    Accent = ParseBrush(value, property);
                     break;
 
                 case "size":
@@ -497,6 +719,68 @@ namespace navigationshurely.terminal
         // ----------------------------------------------------
         // VALIDATION AND FORMATTING
         // ----------------------------------------------------
+
+        private static Brush ParseBrush(string value, string property)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                throw new FormatException(
+                    $"{property} must contain a colour name or hexadecimal colour.");
+            }
+
+            try
+            {
+                object? converted = new BrushConverter().ConvertFromString(
+                    null,
+                    CultureInfo.InvariantCulture,
+                    value.Trim());
+
+                if (converted is SolidColorBrush solid)
+                    return PrepareBrush(solid, property);
+            }
+            catch (Exception ex) when (
+                ex is FormatException ||
+                ex is NotSupportedException ||
+                ex is ArgumentException)
+            {
+                throw new FormatException(
+                    $"{property} must be a valid solid colour, such as '#FF54C8FF' or 'CornflowerBlue'.",
+                    ex);
+            }
+
+            throw new FormatException(
+                $"{property} must be a valid solid colour, such as '#FF54C8FF' or 'CornflowerBlue'.");
+        }
+
+        private static Brush PrepareBrush(Brush value, string property)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+
+            if (value is not SolidColorBrush solid)
+            {
+                throw new ArgumentException(
+                    $"{property} must be a solid colour brush.",
+                    property);
+            }
+
+            if (solid.IsFrozen)
+                return solid;
+
+            SolidColorBrush frozenCopy = solid.Clone();
+
+            if (frozenCopy.CanFreeze)
+                frozenCopy.Freeze();
+
+            return frozenCopy;
+        }
+
+        private static string FormatBrush(Brush brush)
+        {
+            return brush is SolidColorBrush solid
+                ? solid.Color.ToString()
+                : throw new InvalidOperationException(
+                    "Only solid colour brushes can be saved in a Config file.");
+        }
 
         private static void ValidateFiniteNumber(
             string property,
@@ -593,6 +877,24 @@ namespace navigationshurely.terminal
             {
                 throw new FormatException(
                     "Visibility must be Visible, Hidden or Collapsed.");
+            }
+
+            return result;
+        }
+
+        private static System.Windows.TextAlignment ParseTextAlignment(
+            string value)
+        {
+            if (!Enum.TryParse(
+                value,
+                ignoreCase: true,
+                out System.Windows.TextAlignment result) ||
+                !Enum.IsDefined(
+                    typeof(System.Windows.TextAlignment),
+                    result))
+            {
+                throw new FormatException(
+                    "TextAlignment must be Left, Center, Right or Justify.");
             }
 
             return result;

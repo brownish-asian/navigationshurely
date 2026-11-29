@@ -196,6 +196,8 @@ namespace navigationshurely.terminal
                 if (profile.AskForConfig(control.ToString()) == null)
                     profile.AddData(new Config(control));
             }
+
+            profile.AttachConfigObservers();
         }
 
         // ----------------------------------------------------
@@ -353,6 +355,62 @@ namespace navigationshurely.terminal
                 OnPropertyChanged(nameof(CurrentProfile));
 
             return string.Empty;
+        }
+
+        /// <summary>
+        /// Resets the active profile, or a named top-level profile, to its
+        /// original set of control configurations. Other profiles are untouched.
+        /// </summary>
+        public string ResetProfile(string? profileName = null)
+        {
+            Profile? profile;
+
+            if (string.IsNullOrWhiteSpace(profileName))
+            {
+                profile = currentProfile;
+            }
+            else
+            {
+                profile = Children
+                    .OfType<Profile>()
+                    .FirstOrDefault(candidate => string.Equals(
+                        candidate.Name,
+                        profileName,
+                        StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (profile == null)
+                return $"reset: Profile '{profileName}' does not exist.";
+
+            bool workingDirectoryWasInsideProfile =
+                IsWithin(workingDirectory, profile);
+
+            profile.ResetToDefaults();
+
+            // A reset removes any custom directories that may contain the
+            // current working directory. Keep the terminal in a valid location.
+            if (workingDirectoryWasInsideProfile)
+                workingDirectory = profile;
+
+            return $"reset: profile '{profile.Name}' restored to factory defaults.";
+        }
+
+        /// <summary>
+        /// Rebuilds the entire in-memory filesystem exactly as a new Librarian:
+        /// one default_profile containing a default Config for every control.
+        /// </summary>
+        public string ResetFileSystem()
+        {
+            foreach (Data child in Children.ToList())
+                RemoveData(child);
+
+            currentProfile = new Profile("default_profile");
+            AddData(currentProfile);
+            workingDirectory = this;
+
+            OnPropertyChanged(nameof(CurrentProfile));
+
+            return "reset: virtual filesystem restored to its factory baseline.";
         }
 
         // ----------------------------------------------------
@@ -791,6 +849,10 @@ namespace navigationshurely.terminal
                         FontSize = config.FontSize,
                         ContentScale = config.ContentScale,
                         Visibility = config.Visibility,
+                        Foreground = config.Foreground,
+                        Background = config.Background,
+                        BorderBrush = config.BorderBrush,
+                        Accent = config.Accent,
                         Size = config.Size
                     };
 
@@ -804,6 +866,7 @@ namespace navigationshurely.terminal
                         foreach (Data child in profile.Children)
                             copy.AddData(CloneData(child, GetStorageKey(child)));
 
+                        copy.AttachConfigObservers();
                         return copy;
                     }
 

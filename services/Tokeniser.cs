@@ -24,8 +24,14 @@ namespace navigationshurely.services
                     continue;
                 }
 
-                // Comments begin at the start of a token.
-                if (current == '#')
+                // Comments begin at the start of a token. A valid WPF-style
+                // hexadecimal colour is treated as a value only immediately
+                // after a colour option, so ordinary hash comments keep working.
+                bool isColourValue = current == '#' &&
+                    IsHexColourToken(input, i) &&
+                    IsColourOptionValue(tokens);
+
+                if (current == '#' && !isColourValue)
                 {
                     while (i < input.Length && input[i] != '\n')
                         i++;
@@ -62,6 +68,41 @@ namespace navigationshurely.services
         private static bool IsDelimiter(char c)
         {
             return char.IsWhiteSpace(c) || c is ';' or '>';
+        }
+
+        private static bool IsColourOptionValue(List<Token> tokens)
+        {
+            int commandStart = tokens.FindLastIndex(
+                token => token.Type == TokenType.Semicolon) + 1;
+
+            if (tokens.Count - commandStart < 3)
+                return false;
+
+            string command = tokens[commandStart].Value.ToLowerInvariant();
+            string option = tokens[^1].Value.ToLowerInvariant();
+
+            bool isColourCommand = command is "colour" or "color";
+            bool isColourOption = option is
+                "--foreground" or "--background" or "--border" or
+                "--borderbrush" or "--accent";
+
+            return isColourCommand && isColourOption;
+        }
+
+        private static bool IsHexColourToken(string input, int start)
+        {
+            if (start >= input.Length || input[start] != '#')
+                return false;
+
+            int end = start + 1;
+            while (end < input.Length && Uri.IsHexDigit(input[end]))
+                end++;
+
+            int digitCount = end - start - 1;
+            bool supportedLength = digitCount is 3 or 4 or 6 or 8;
+            bool endsToken = end == input.Length || IsDelimiter(input[end]);
+
+            return supportedLength && endsToken;
         }
 
         private static bool TryReadSymbol(
