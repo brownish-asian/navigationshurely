@@ -16,6 +16,15 @@ namespace navigationshurely.Services
         public event Action? AdminSession;
 
         private readonly Linguist _linguist;
+        private DiagnosticsService? _diagnostics;
+
+        public string DiagnosticsSnapshot() => _linguist.DiagnosticsSnapshot();
+
+        public void AttachDiagnostics(DiagnosticsService diagnostics)
+        {
+            _diagnostics = diagnostics ?? throw new ArgumentNullException(nameof(diagnostics));
+            _linguist.Diagnostics = diagnostics;
+        }
 
         public InputHandler(AliasCatalogue aliasCatalog)
         {
@@ -100,7 +109,14 @@ namespace navigationshurely.Services
 
         public Command? GetCommand()
         {
-            return _linguist.TakeCommand();
+            Command? command = _linguist.TakeCommand();
+            if (_diagnostics?.IsCollecting == true)
+            {
+                _diagnostics.Record(nameof(InputHandler), "COMMAND CONSUMED",
+                    command == null ? "No pending parser command." :
+                    $"Mode={command.Mode}, Direction={command.Direction}, Quantity={command.Quantity}, SearchText=\"{command.SearchText}\"");
+            }
+            return command;
         }
 
         // Restore the navigation mode that preceded the current search session.

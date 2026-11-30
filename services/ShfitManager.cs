@@ -7,6 +7,7 @@ namespace navigationshurely.services
     public sealed class ShiftManager
     {
         private readonly Librarian _librarian;
+        public DiagnosticsService? Diagnostics { get; set; }
 
         public ShiftManager(Librarian librarian)
         {
@@ -30,7 +31,7 @@ namespace navigationshurely.services
             }
 
             Config config = GetActiveConfig(control);
-
+            Diagnostics?.Record(nameof(ShiftManager), "LAYOUT", $"SetPosition {control}", $"Left={left}; Top={top}");
             config.SetPosition(left, top);
         }
 
@@ -50,6 +51,7 @@ namespace navigationshurely.services
             }
 
             Config config = GetActiveConfig(control);
+            Diagnostics?.Record(nameof(ShiftManager), "LAYOUT", $"Shift {control}", $"DeltaX={deltaX}; DeltaY={deltaY}");
 
             // Calculate every requested coordinate before changing
             // the configuration. Config.SetPosition validates both
@@ -79,6 +81,8 @@ namespace navigationshurely.services
             double? fontSize = null,
             double? contentScale = null)
         {
+            Diagnostics?.Record(nameof(ShiftManager), "LAYOUT", $"SetLayout {control}",
+                $"Left={left}; Top={top}; Width={width}; Height={height}; FontSize={fontSize}; ContentScale={contentScale}");
             GetActiveConfig(control).SetLayout(
                 left,
                 top,

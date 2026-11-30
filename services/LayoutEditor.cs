@@ -42,8 +42,15 @@ namespace navigationshurely.services
         private DragSession? _dragSession;
         private bool _isEnabled;
 
+        public DiagnosticsService? Diagnostics { get; set; }
+        public event Action<Controls?>? SelectionChanged;
+        public event Action<bool>? EditModeChanged;
         public bool IsEnabled => _isEnabled;
         public Controls? SelectedControl => _selectedControl;
+        public IReadOnlyCollection<Controls> RegisteredControls => _regions.Keys.ToArray();
+        public bool IsRegionRegistered(Controls control) => _regions.ContainsKey(control);
+        public bool TryGetRegisteredRegion(Controls control, out FrameworkElement? element) =>
+            _regions.TryGetValue(control, out element);
 
         public LayoutEditor(
             Canvas canvas,
@@ -123,6 +130,9 @@ namespace navigationshurely.services
                 return;
 
             _isEnabled = enabled;
+            Diagnostics?.Record(nameof(LayoutEditor), "EDITOR", $"EditMode={enabled}",
+                $"SelectedControl={_selectedControl?.ToString() ?? "<none>"}; Registered={string.Join(", ", _regions.Keys)}");
+            EditModeChanged?.Invoke(enabled);
             CancelDrag();
 
             // Empty portions of configurable panels become selectable only
@@ -581,6 +591,10 @@ namespace navigationshurely.services
 
             _observedConfig = null;
             _selectedControl = control;
+            Diagnostics?.Record(nameof(LayoutEditor), "SELECTION",
+                $"SelectedControl={control?.ToString() ?? "<none>"}",
+                $"Reason=mouse selection/editor clear; EditMode={_isEnabled}");
+            SelectionChanged?.Invoke(control);
 
             if (control.HasValue)
                 ObserveConfig(_shiftManager.GetConfig(control.Value));

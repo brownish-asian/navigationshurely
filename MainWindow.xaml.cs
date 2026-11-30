@@ -72,6 +72,7 @@ namespace navigationshurely
 
         private readonly InputHandler inputHandler;
         private readonly BibleDatabase _database;
+        private readonly DiagnosticsService _diagnostics;
         private readonly BibleNavigator navigator;
         private readonly AliasCatalogue _aliasCatalog = new();
 
@@ -166,6 +167,13 @@ namespace navigationshurely
         public MainWindow()
         {
             InitializeComponent();
+            _diagnostics = new DiagnosticsService(Dispatcher);
+            testLogItems.ItemsSource = _diagnostics.Entries;
+            testKeyboardItems.ItemsSource = _diagnostics.KeyboardHistory;
+            testDiagnosticsRetention.Text = _diagnostics.RetentionDescription;
+            _diagnostics.Entries.CollectionChanged += (_, _) => RefreshDiagnosticsDisplay();
+            _diagnostics.KeyboardHistory.CollectionChanged += (_, _) =>
+                testKeyboardScrollViewer.ScrollToEnd();
             currentWindowsUserIdentity = GetCurrentWindowsUserIdentity();
 
             SettingsGuy settingsGuy = new SettingsGuy();
@@ -173,6 +181,8 @@ namespace navigationshurely
             plumber.LastMarks ??= new Dictionary<int, VerseReference>();
             verseFontSizeAdjustment = NormalizeVerseFontSizeAdjustment(
                 plumber.LastVerseFontSizeAdjustment);
+
+            librarian.Diagnostics = _diagnostics;
 
             try
             {
@@ -195,10 +205,16 @@ namespace navigationshurely
                     MessageBoxImage.Warning);
             }
 
-            kingState = new KingState(librarian);
+            kingState = new KingState(librarian)
+            {
+                Diagnostics = _diagnostics
+            };
             DataContext = kingState;
 
-            shiftManager = new ShiftManager(librarian);
+            shiftManager = new ShiftManager(librarian)
+            {
+                Diagnostics = _diagnostics
+            };
             layoutEditor = new LayoutEditor(
                 MainCanvas,
                 layoutEditorOverlay,
@@ -216,7 +232,10 @@ namespace navigationshurely
                     new(LayoutResizeHandle.SouthWest, layoutHandleSouthWest),
                     new(LayoutResizeHandle.West, layoutHandleWest)
                 },
-                shiftManager);
+                shiftManager)
+            {
+                Diagnostics = _diagnostics
+            };
 
             layoutEditor.RegisterRegion(Controls.TitleBox, titleBox);
             layoutEditor.RegisterRegion(Controls.TranslationBox, translationBox);
@@ -232,8 +251,19 @@ namespace navigationshurely
             layoutEditor.RegisterEditSurface(Controls.FrequencyBox, frequencyBoxEditSurface);
             layoutEditor.RegisterEditSurface(Controls.AliasBox, aliasBoxEditSurface);
             layoutEditor.RegisterEditSurface(Controls.ModeBox, modeBoxEditSurface);
+            layoutEditor.SelectionChanged += _ =>
+            {
+                if (_diagnostics.IsCollecting)
+                    RecordControlSnapshots();
+            };
+            layoutEditor.EditModeChanged += _ =>
+            {
+                if (_diagnostics.IsCollecting)
+                    RecordControlSnapshots();
+            };
 
             kingState.PropertyChanged += KingState_PropertyChanged;
+            kingState.ConfigurationChanged += KingState_ConfigurationChanged;
 
             backgroundImagePath = plumber.LastImageFilePath;
             BackgroundBrush.ImageSource = new BitmapImage(
@@ -244,14 +274,19 @@ namespace navigationshurely
                 Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF));
 
             inputHandler = new InputHandler(_aliasCatalog);
+            inputHandler.AttachDiagnostics(_diagnostics);
             _database = BibleDatabase.Master(plumber.LastTranslationNumber);
+            _database.Diagnostics = _diagnostics;
             navigator = new BibleNavigator(
                 _database,
                 plumber.LastMarks,
                 plumber.LastBookNumber,
                 plumber.LastChapterNumber,
                 plumber.LastVerseNumber,
-                _aliasCatalog);
+                _aliasCatalog)
+            {
+                Diagnostics = _diagnostics
+            };
 
             ConnectNavigatorEvents();
             ConnectInputEvents();
@@ -326,12 +361,40 @@ namespace navigationshurely
             if (string.IsNullOrEmpty(e.PropertyName) ||
                 e.PropertyName == nameof(KingState.ActiveProfile))
             {
+                _diagnostics.Record(nameof(MainWindow), "PROFILE", "Active profile changed.",
+                    kingState.DiagnosticsSnapshot());
                 layoutEditor.RefreshSelection();
                 lastMeasuredVerseWidth = -1;
                 lastMeasuredVerseHeight = -1;
                 AdjustVerseFontSize(force: true);
                 InterfaceUpdate(commandWasProcessedByNavigator: false);
+                QueueControlSnapshot();
             }
+        }
+
+        private void KingState_ConfigurationChanged(Config config, string? propertyName)
+        {
+            QueueControlSnapshot();
+        }
+
+        private void QueueControlSnapshot()
+        {
+            if (!_diagnostics.IsCollecting || _controlSnapshotQueued)
+                return;
+
+            _controlSnapshotQueued = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+            {
+                _controlSnapshotQueued = false;
+                if (!_diagnostics.IsCollecting)
+                    return;
+
+                // InterfaceUpdate has already applied the active profile's
+                // brushes/visibility before this idle-priority snapshot runs.
+                RecordActiveHighlight();
+                RecordControlSnapshots();
+                QueueTestBoundsRefresh();
+            }));
         }
 
         private void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -403,6 +466,8 @@ namespace navigationshurely
 
         private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            _diagnostics.RecordKey("MainWindow", e);
+
             // Ctrl+Q is the application's global exit shortcut. Keep it
             // available while freemove owns keyboard input as well.
             if (e.Key == Key.Q &&
@@ -410,6 +475,16 @@ namespace navigationshurely
             {
                 e.Handled = true;
                 CloseApplication();
+                return;
+            }
+
+            // Ctrl+Alt+L toggles the diagnostic console.
+            // The shortcut is reserved even for unverified users,
+            // but it does nothing unless the current Windows account
+            // has completed the one-time admin verification.
+            if (TryHandleTestConsoleShortcut(e))
+            {
+                e.Handled = true;
                 return;
             }
 
@@ -520,6 +595,83 @@ namespace navigationshurely
             return true;
         }
 
+
+
+        private bool TryHandleTestConsoleShortcut(KeyEventArgs e)
+        {
+            if (layoutEditor.IsEnabled)
+                return false;
+
+            ModifierKeys modifiers = Keyboard.Modifiers;
+
+            if (modifiers != (ModifierKeys.Control | ModifierKeys.Alt))
+                return false;
+
+            Key pressedKey = e.Key == Key.System
+                ? e.SystemKey
+                : e.Key;
+
+            if (pressedKey != Key.L)
+                return false;
+
+            // Authentication is checked every time the shortcut is used.
+            if (!IsAdminVerifiedForCurrentUser)
+            {
+                _diagnostics.Record(
+                    nameof(MainWindow),
+                    "SECURITY",
+                    "Rejected Ctrl+Alt+L: current Windows account is not admin-verified.");
+
+                return true;
+            }
+
+            ToggleTestConsoleFromShortcut();
+
+            return true;
+        }
+
+        private void CloseTestConsole()
+        {
+            _diagnostics.Record(
+                nameof(MainWindow),
+                "TEST MODE",
+                "Test console closed.");
+
+            kingState.TestControlsVisibility = Visibility.Collapsed;
+
+            // Remove the visual diagnostic outlines.
+            testBoundsOverlay.Children.Clear();
+
+            _diagnostics.StopSession();
+
+            Dispatcher.BeginInvoke(
+                DispatcherPriority.Input,
+                new Action(() =>
+                {
+                    if (!IsVisible)
+                        return;
+
+                    Activate();
+                    MainCanvas.Focus();
+                    Keyboard.Focus(MainCanvas);
+                }));
+        }
+
+        private void ToggleTestConsoleFromShortcut()
+        {
+            if (!IsAdminVerifiedForCurrentUser || layoutEditor.IsEnabled)
+                return;
+
+            if (kingState.TestControlsVisibility == Visibility.Visible)
+            {
+                CloseTestConsole();
+            }
+            else
+            {
+                AdminWindow_TestModeRequested();
+            }
+        }
+
         private bool IsAdminVerifiedForCurrentUser =>
             !string.IsNullOrWhiteSpace(plumber.AdminVerifiedUserIdentity) &&
             string.Equals(
@@ -545,13 +697,168 @@ namespace navigationshurely
             return $"{Environment.MachineName}\\{Environment.UserName}";
         }
 
+
+        // =========================================================
+        // TEST MODE VISUAL BOUNDS
+        // =========================================================
+
+        private void QueueTestBoundsRefresh()
+        {
+            if (kingState.TestControlsVisibility != Visibility.Visible ||
+                _testBoundsRefreshQueued)
+            {
+                return;
+            }
+
+            _testBoundsRefreshQueued = true;
+
+            Dispatcher.BeginInvoke(
+                DispatcherPriority.ContextIdle,
+                new Action(() =>
+                {
+                    _testBoundsRefreshQueued = false;
+
+                    if (kingState.TestControlsVisibility != Visibility.Visible)
+                    {
+                        testBoundsOverlay.Children.Clear();
+                        return;
+                    }
+
+                    RefreshTestBoundsOverlay();
+                }));
+        }
+
+
+        private void RefreshTestBoundsOverlay()
+        {
+            testBoundsOverlay.Children.Clear();
+
+            DrawTestBoundsForChildren(MainCanvas);
+        }
+
+
+        private void DrawTestBoundsForChildren(DependencyObject parent)
+        {
+            int childCount = VisualTreeHelper.GetChildrenCount(parent);
+
+            for (int i = 0; i < childCount; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(parent, i);
+
+                // Do not draw outlines around the diagnostics console
+                // or the layout editor's own selection surfaces.
+                if (ReferenceEquals(child, testBoundsOverlay) ||
+                    ReferenceEquals(child, testControlsPanel) ||
+                    ReferenceEquals(child, layoutEditorOverlay))
+                {
+                    continue;
+                }
+
+                if (child is FrameworkElement element &&
+                    element.IsVisible &&
+                    element.ActualWidth > 2 &&
+                    element.ActualHeight > 2 &&
+                    (
+                        element is Border ||
+                        element is TextBlock ||
+                        element is Control ||
+                        element is Panel ||
+                        element is Image ||
+                        element is Shape
+                    ))
+                {
+                    try
+                    {
+                        GeneralTransform transform =
+                            element.TransformToAncestor(MainCanvas);
+
+                        Rect bounds = transform.TransformBounds(
+                            new Rect(
+                                0,
+                                0,
+                                element.ActualWidth,
+                                element.ActualHeight));
+
+                        if (bounds.Width > 2 && bounds.Height > 2)
+                        {
+                            Rectangle outline = new Rectangle
+                            {
+                                Width = bounds.Width,
+                                Height = bounds.Height,
+
+                                Stroke = GetTestBoundsBrush(element),
+
+                                StrokeThickness = 1.5,
+
+                                Fill = Brushes.Transparent,
+
+                                IsHitTestVisible = false,
+
+                                SnapsToDevicePixels = true
+                            };
+
+                            Canvas.SetLeft(outline, bounds.Left);
+                            Canvas.SetTop(outline, bounds.Top);
+
+                            testBoundsOverlay.Children.Add(outline);
+                        }
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Ignore elements that cannot be transformed
+                        // into MainCanvas coordinates.
+                    }
+                }
+
+                // Continue recursively through the visual tree.
+                DrawTestBoundsForChildren(child);
+            }
+        }
+
+
+        private static Brush GetTestBoundsBrush(FrameworkElement element)
+        {
+            if (element is Border)
+                return Brushes.DeepSkyBlue;
+
+            if (element is TextBlock)
+                return Brushes.Orange;
+
+            if (element is Control)
+                return Brushes.LimeGreen;
+
+            if (element is Panel)
+                return Brushes.Magenta;
+
+            return Brushes.Yellow;
+        }
+
+
         private void TestPanelExit_Click(object sender, RoutedEventArgs e)
         {
-            // Only the panel's exit affordance is wired in this version.
-            // The `test` command and diagnostic/logging pipeline remain for
-            // the next implementation pass, as requested.
-            kingState.TestControlsVisibility = Visibility.Collapsed;
+            CloseTestConsole();
+
+            // This is a genuine WPF button-click event,
+            // so setting Handled is perfectly valid.
             e.Handled = true;
+        }
+
+        private void TestKeyboardToggle_Click(object sender, RoutedEventArgs e)
+        {
+            bool show = testKeyboardPanel.Visibility != Visibility.Visible;
+            testKeyboardPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            testKeyboardToggleButton.Content = show ? "HIDE KEYS" : "KEYS";
+            if (show)
+                testKeyboardScrollViewer.ScrollToEnd();
+            e.Handled = true;
+        }
+
+        private void RefreshDiagnosticsDisplay()
+        {
+            testLogEmptyState.Visibility = _diagnostics.Entries.Count == 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            testLogScrollViewer.ScrollToEnd();
         }
 
         private bool TryHandleVerseFontShortcut(KeyEventArgs e)
@@ -631,12 +938,20 @@ namespace navigationshurely
         // Shared processing pipeline for keyboard and mouse input.
         private void HandleInputResult(EntireCommandStatus status)
         {
+            if (_diagnostics.IsCollecting)
+            {
+                _diagnostics.Record(nameof(MainWindow), "INPUT RESULT", status.ToString(),
+                    inputHandler.DiagnosticsSnapshot());
+            }
+
             if (status == EntireCommandStatus.Valid)
             {
                 Command? command = inputHandler.GetCommand();
 
                 if (command != null)
                 {
+                    _diagnostics.Record(nameof(MainWindow), "NAVIGATION COMMAND",
+                        $"Mode={command.Mode}; Direction={command.Direction}; Quantity={command.Quantity}; SearchText=\"{command.SearchText}\"");
                     navigator.ProcessCommand(command);
 
                     InterfaceUpdate(commandWasProcessedByNavigator: true);
@@ -824,12 +1139,14 @@ namespace navigationshurely
             // Vim session survive temporarily entering free-move mode.
             if (activeAdminWindow != null)
             {
+                if (!activeAdminWindow.IsVisible)
+                    activeAdminWindow.Show();
                 activeAdminWindow.Activate();
                 activeAdminWindow.FocusCommandLine();
                 return;
             }
 
-            AdminWindow adminWindow = new AdminWindow(kingState, librarian)
+            AdminWindow adminWindow = new AdminWindow(kingState, librarian, _diagnostics)
             {
                 Owner = this
             };
@@ -838,6 +1155,7 @@ namespace navigationshurely
 
             adminWindow.FreeMoveRequested += AdminWindow_FreeMoveRequested;
             adminWindow.FreeMoveTerminalHidden += AdminWindow_FreeMoveTerminalHidden;
+            adminWindow.TestModeRequested += AdminWindow_TestModeRequested;
             adminWindow.Closed += AdminWindow_Closed;
 
             // The terminal is modeless so the owner remains available during
@@ -846,6 +1164,33 @@ namespace navigationshurely
             adminWindow.FocusCommandLine();
 
             inputHandler.ExitSearchMode();
+        }
+
+        private void AdminWindow_TestModeRequested()
+        {
+            _diagnostics.StartSession();
+
+            AdminWindow? terminal = activeAdminWindow;
+            terminal?.HideForTestMode();
+            kingState.TestControlsVisibility = Visibility.Visible;
+            QueueTestBoundsRefresh();
+            _diagnostics.Record(nameof(MainWindow), "TEST MODE",
+                "Diagnostics console activated; keyboard control returned to MainWindow.",
+                "The modeless terminal is hidden, not closed, preserving its transcript, history and Vim session.");
+
+            RecordDiagnosticsSnapshots();
+
+            // Hiding the owned terminal and activating its owner can trigger
+            // WPF activation events. Defer focus until those transitions finish.
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+            {
+                if (!IsVisible || (terminal != null && terminal.IsVisible))
+                    return;
+
+                Activate();
+                MainCanvas.Focus();
+                Keyboard.Focus(MainCanvas);
+            }));
         }
 
         private void AdminWindow_FreeMoveRequested()
@@ -902,12 +1247,271 @@ namespace navigationshurely
         }
 
 
+        private void RecordDiagnosticsSnapshots()
+        {
+            _diagnostics.Record(nameof(MainWindow), "SNAPSHOT", "MainWindow state",
+                $"Layout={layout}; GlobalUiVisible={globalUiVisible}; SearchUiRequestedVisible={searchUiRequestedVisible}; " +
+                $"MarksVisible={marksVisible}; EnterVisible={enterVisible}; OptionsVisible={optionsVisible}; " +
+                $"AdminTerminalVisible={activeAdminWindow?.IsVisible ?? false}; TestPanelVisibility={kingState.TestControlsVisibility}; " +
+                $"LayoutEditorEnabled={layoutEditor.IsEnabled}; SelectedControl={layoutEditor.SelectedControl?.ToString() ?? "<none>"}; " +
+                $"Window={ActualWidth:0.##}x{ActualHeight:0.##}");
+            _diagnostics.Record(nameof(InputHandler), "SNAPSHOT", "Navigation input/parser state",
+                inputHandler.DiagnosticsSnapshot());
+            _diagnostics.Record(nameof(BibleNavigator), "SNAPSHOT", "Navigation state",
+                navigator.DiagnosticsSnapshot());
+            _diagnostics.Record(nameof(BibleDatabase), "SNAPSHOT", "Database state",
+                _database.DiagnosticsSnapshot());
+            _diagnostics.Record(nameof(Librarian), "SNAPSHOT", "Virtual filesystem/profile state",
+                librarian.DiagnosticsSnapshot());
+            _diagnostics.Record(nameof(KingState), "SNAPSHOT", "Observable application state",
+                kingState.DiagnosticsSnapshot());
+            _diagnostics.Record(nameof(LayoutEditor), "SNAPSHOT", "Registered layout regions",
+                $"Enabled={layoutEditor.IsEnabled}; Selected={layoutEditor.SelectedControl?.ToString() ?? "<none>"}; " +
+                $"Registered={string.Join(", ", layoutEditor.RegisteredControls)}; " +
+                $"Unregistered={string.Join(", ", Enum.GetValues(typeof(Controls)).Cast<Controls>().Where(c => !layoutEditor.IsRegionRegistered(c)))}");
+            if (activeAdminWindow != null)
+                _diagnostics.Record(nameof(AdminWindow), "SNAPSHOT", "Terminal and processor state",
+                    activeAdminWindow.DiagnosticsSnapshot());
+
+            RecordActiveHighlight(force: true);
+            RecordControlSnapshots(force: true);
+        }
+
+        private readonly Dictionary<Controls, string> _lastControlSnapshots = new();
+
+        private void RecordControlSnapshots(bool force = false)
+        {
+            foreach (Controls control in Enum.GetValues(typeof(Controls)))
+            {
+                Config config;
+                try
+                {
+                    config = kingState.ActiveProfile.GetControlConfig(control);
+                }
+                catch (Exception ex)
+                {
+                    _diagnostics.Record(nameof(MainWindow), "CONTROL CONFIG ERROR",
+                        $"Could not inspect {control} configuration.", ex.Message);
+                    continue;
+                }
+
+                FrameworkElement? element = GetControlElement(control);
+                FrameworkElement? styledElement = GetControlStyleElement(control) ?? element;
+                string actualSize = element == null
+                    ? "<not mapped>"
+                    : $"{element.ActualWidth:0.##}x{element.ActualHeight:0.##}";
+                string actualPosition = element switch
+                {
+                    Window window => $"Window=({window.Left:0.##},{window.Top:0.##})",
+                    null => "<not mapped>",
+                    _ => $"Canvas=({Canvas.GetLeft(element):0.##},{Canvas.GetTop(element):0.##})"
+                };
+                string font = styledElement switch
+                {
+                    TextBlock text => text.FontSize.ToString("0.##"),
+                    Control controlElement => controlElement.FontSize.ToString("0.##"),
+                    _ => "n/a"
+                };
+                string foreground = styledElement switch
+                {
+                    TextBlock text => BrushText(text.Foreground),
+                    Control controlElement => BrushText(controlElement.Foreground),
+                    _ => "n/a"
+                };
+                string background = styledElement switch
+                {
+                    Border borderr => BrushText(borderr.Background),
+                    Panel panel => BrushText(panel.Background),
+                    TextBlock text => BrushText(text.Background),
+                    Control controlElement => BrushText(controlElement.Background),
+                    _ => "n/a"
+                };
+                string border = styledElement is Border borderElement
+                    ? BrushText(borderElement.BorderBrush)
+                    : "n/a";
+                bool highlighted = IsControlHighlighted(control, _lastHighlightTarget);
+
+                string snapshot =
+                    $"{control}: configured=({config.Left:0.##},{config.Top:0.##},{FormatDimension(config.Width)},{FormatDimension(config.Height)}); " +
+                    $"actual={actualSize} {actualPosition}; actualFont={font}; configuredFont={config.FontSize:0.##}; contentScale={config.ContentScale:0.##}; " +
+                    $"configuredVisibility={config.Visibility}; actualVisibility={element?.Visibility.ToString() ?? "<not mapped>"}; " +
+                    $"registeredForLayout={layoutEditor.IsRegionRegistered(control)}; selected={layoutEditor.SelectedControl == control}; highlighted={highlighted}; " +
+                    $"configuredColours=[foreground={BrushText(config.Foreground)}, background={BrushText(config.Background)}, border={BrushText(config.BorderBrush)}, accent={BrushText(config.Accent)}]; " +
+                    $"actualColours=[foreground={foreground}, background={background}, border={border}]";
+
+                if (force || !_lastControlSnapshots.TryGetValue(control, out string? previous) ||
+                    !string.Equals(previous, snapshot, StringComparison.Ordinal))
+                {
+                    _diagnostics.Record(nameof(MainWindow), "CONTROL", snapshot);
+                    _lastControlSnapshots[control] = snapshot;
+                }
+            }
+        }
+
+        private FrameworkElement? GetControlElement(Controls control) => control switch
+        {
+            Controls.TitleBox => titleBox,
+            Controls.TranslationBox => translationBox,
+            Controls.VerseBox => verseContainer,
+            Controls.AliasBox => aliasBox,
+            Controls.FrequencyBox => frequencyBox,
+            Controls.EnterBox => refreshSearchBox,
+            Controls.BottomList => bottomListViewport,
+            Controls.RightList => rightListViewport,
+            Controls.GuidedHud => guidedHudRegion,
+            Controls.GuidedSearchBox => searchBorder,
+            Controls.ModeBox => modeBox,
+            Controls.BufferBox => bufferBoxBorder,
+            Controls.Terminal => activeAdminWindow,
+            _ => null
+        };
+
+        private FrameworkElement? GetControlStyleElement(Controls control) => control switch
+        {
+            Controls.VerseBox => verseBox,
+            Controls.RightList => rightListBorder,
+            Controls.BottomList => bottomListBorder,
+            Controls.GuidedHud => guidedHudRegion,
+            Controls.GuidedSearchBox => searchBorder,
+            Controls.BufferBox => bufferBoxBorder,
+            _ => GetControlElement(control)
+        };
+
+        private bool IsControlHighlighted(Controls control, string? target)
+        {
+            bool isTarget = target switch
+            {
+                "bottomListBorder" => control == Controls.BottomList,
+                "rightListBorder" => control == Controls.RightList,
+                "bufferBoxBorder" => control == Controls.BufferBox,
+                "searchBorder" => control == Controls.GuidedSearchBox,
+                "bBorder" or "cBorder" or "vBorder" => control == Controls.GuidedHud,
+                _ => false
+            };
+
+            return isTarget && IsHighlightVisible(target!);
+        }
+
+        private bool IsHighlightVisible(string target) => target switch
+        {
+            "bottomListBorder" => bottomListBorder.IsVisible,
+            "rightListBorder" => rightListBorder.IsVisible,
+            "bufferBoxBorder" => bufferBoxBorder.IsVisible,
+            "searchBorder" => searchBorder.IsVisible,
+            "bBorder" => bBorder.IsVisible,
+            "cBorder" => cBorder.IsVisible,
+            "vBorder" => vBorder.IsVisible,
+            _ => false
+        };
+
+        private Brush? GetActualHighlightBrush(string target) => target switch
+        {
+            "bottomListBorder" => bottomListBorder.BorderBrush,
+            "rightListBorder" => rightListBorder.BorderBrush,
+            "bufferBoxBorder" => bufferBoxBorder.BorderBrush,
+            "searchBorder" => searchBorder.BorderBrush,
+            "bBorder" => bBorder.BorderBrush,
+            "cBorder" => cBorder.BorderBrush,
+            "vBorder" => vBorder.BorderBrush,
+            _ => null
+        };
+
+        private static string BrushText(Brush? brush) => brush?.ToString() ?? "<none>";
+
+        private static string FormatDimension(double value) =>
+            double.IsNaN(value) ? "Auto" : value.ToString("0.##");
+
+        private string? _lastHighlightDescription;
+        private string? _lastHighlightTarget;
+        private bool _controlSnapshotQueued;
+        private bool _testBoundsRefreshQueued;
+
+        private void RecordActiveHighlight(bool force = false)
+        {
+            if (!_diagnostics.IsCollecting)
+                return;
+
+            string target = "<none>";
+            string colour = "<none>";
+            string reason = "No active border/highlight rule applies.";
+            State state = inputHandler.getState();
+
+            if (layout == Layout.Classic)
+            {
+                if (state == State.Filter && bottomList.Items.Count > 0)
+                {
+                    target = "bottomListBorder";
+                    colour = BrushText(librarian.CurrentProfile.BottomListConfig.Accent);
+                    reason = "Classic Filter state with visible bottom-list items.";
+                }
+                else if (state == State.Choice && inputHandler.SearchResultsAvailable && rightList.Items.Count > 0)
+                {
+                    target = "rightListBorder";
+                    colour = BrushText(librarian.CurrentProfile.RightListConfig.Accent);
+                    reason = "Classic Choice state with available search results.";
+                }
+                else if (state == State.Query)
+                {
+                    target = "bufferBoxBorder";
+                    colour = BrushText(librarian.CurrentProfile.BufferBoxConfig.Accent);
+                    reason = "Classic Query state highlights the command buffer.";
+                }
+            }
+            else
+            {
+                if (state == State.B || state == State.C || state == State.V)
+                {
+                    target = state switch { State.B => "bBorder", State.C => "cBorder", _ => "vBorder" };
+                    colour = BrushText(librarian.CurrentProfile.GuidedHudConfig.Accent);
+                    reason = $"Guided navigation state {state} activates its mode indicator.";
+                }
+                else if (state == State.Filter && bottomList.Items.Count > 0)
+                {
+                    target = "bottomListBorder";
+                    colour = BrushText(librarian.CurrentProfile.BottomListConfig.Accent);
+                    reason = "Guided Filter state with bottom-list items.";
+                }
+                else if (state == State.Choice && inputHandler.SearchResultsAvailable && rightList.Items.Count > 0)
+                {
+                    target = "rightListBorder";
+                    colour = BrushText(librarian.CurrentProfile.RightListConfig.Accent);
+                    reason = "Guided Choice state with available search results.";
+                }
+                else if (state is State.S or State.Query or State.Filter or State.Choice)
+                {
+                    target = "searchBorder";
+                    colour = BrushText(librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
+                    reason = state switch
+                    {
+                        State.Filter => "Guided Filter fallback: no bottom-list items, so the search border is accented.",
+                        State.Choice => "Guided Choice fallback: no available results to highlight, so the search border is accented.",
+                        _ => $"Guided search state {state}: default search-border accent."
+                    };
+                }
+            }
+
+            if (target != "<none>")
+                colour = BrushText(GetActualHighlightBrush(target));
+
+            string visibility = target == "<none>"
+                ? "n/a"
+                : $"{IsHighlightVisible(target)} (IsVisible)";
+            string description = $"Target={target}; Colour={colour}; Visible={visibility}; Reason={reason}; Layout={layout}; State={state}";
+            if (force || !string.Equals(_lastHighlightDescription, description, StringComparison.Ordinal))
+            {
+                _diagnostics.Record(nameof(MainWindow), "HIGHLIGHT", "Active UI highlight evaluated.", description);
+                _lastHighlightDescription = description;
+                _lastHighlightTarget = target;
+            }
+        }
+
         // =========================================================
         // LAYOUT VISIBILITY
         // =========================================================
 
         private void SwitchLayouts()
         {
+            Layout previousLayout = layout;
             if (layout == Layout.Classic)
             {
                 layout = Layout.Guided;
@@ -919,6 +1523,9 @@ namespace navigationshurely
                 layout = Layout.Classic;
                 ShowClassicLayout(Visibility.Visible);
             }
+
+            _diagnostics.Record(nameof(MainWindow), "LAYOUT", $"Layout changed: {previousLayout} -> {layout}");
+            RecordActiveHighlight();
         }
 
         private void ShowGuidedLayout(Visibility visibility)
@@ -966,7 +1573,11 @@ namespace navigationshurely
 
         private void SetGlobalUiVisibilityCore(bool visible)
         {
+            bool previous = globalUiVisible;
             globalUiVisible = visible;
+            _diagnostics.Record(nameof(MainWindow), "VISIBILITY",
+                $"Global UI visibility: {previous} -> {visible}",
+                $"SearchRequested={searchUiRequestedVisible}; MarksVisible={marksVisible}; EnterVisible={enterVisible}");
 
             Visibility ordinaryControlsVisibility = visible
                 ? Visibility.Visible
@@ -988,7 +1599,11 @@ namespace navigationshurely
 
         private void SetSearchUiRequestedVisibility(bool visible)
         {
+            bool previous = searchUiRequestedVisible;
             searchUiRequestedVisible = visible;
+            _diagnostics.Record(nameof(MainWindow), "VISIBILITY",
+                $"Search UI requested visibility: {previous} -> {visible}",
+                $"GlobalUiVisible={globalUiVisible}; MarksVisible={marksVisible}; EnterVisible={enterVisible}");
 
             if (visible)
             {
@@ -1022,7 +1637,9 @@ namespace navigationshurely
 
         private void ShowMarks(bool visible)
         {
+            bool previous = marksVisible;
             marksVisible = visible;
+            _diagnostics.Record(nameof(MainWindow), "VISIBILITY", $"Marks visibility: {previous} -> {visible}");
             ApplyMarksVisibility();
         }
 
@@ -1030,7 +1647,9 @@ namespace navigationshurely
         {
             // This is the single source of truth for the Enter prompt.
             // Always update the backing state before refreshing the UI.
+            bool previous = enterVisible;
             enterVisible = visible;
+            _diagnostics.Record(nameof(MainWindow), "VISIBILITY", $"Enter prompt visibility: {previous} -> {visible}");
             ApplySearchUiVisibility();
         }
 
@@ -1303,6 +1922,10 @@ namespace navigationshurely
             ApplyRightListVisibility();
 
             ApplyBottomListVisibility();
+            RecordActiveHighlight();
+            RecordControlSnapshots();
+
+            QueueTestBoundsRefresh();
         }
 
         private void UpdateClassicInterface(bool commandWasProcessedByNavigator)

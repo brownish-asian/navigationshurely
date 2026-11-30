@@ -6,6 +6,7 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using navigationshurely.models;
+using navigationshurely.services;
 
 namespace navigationshurely.terminal
 {
@@ -15,6 +16,75 @@ namespace navigationshurely.terminal
         private StorageFacility workingDirectory;
 
         public Profile CurrentProfile => currentProfile;
+        public DiagnosticsService? Diagnostics { get; set; }
+
+        /// <summary>Small filesystem/profile overview. File contents are never copied.</summary>
+        public string DiagnosticsSnapshot()
+        {
+            int directories = 0;
+            int files = 0;
+            CountEntries(this, ref directories, ref files);
+            string profiles = string.Join(", ", Children.OfType<Profile>().Select(profile => profile.Name));
+            string configurations = string.Join(", ", currentProfile.Children.OfType<Config>()
+                .Select(config => config.Identifier.ToString()));
+            var preview = new List<string>(32);
+            CollectTreePreview(this, string.Empty, preview, 32);
+
+            return $"Root=/{Name}; WorkingDirectory={GetPath(workingDirectory)}; " +
+                $"ActiveProfile={currentProfile.Name}; Profiles=[{profiles}]; " +
+                $"Directories={directories}; Files={files}; ActiveProfileConfigs=[{configurations}]; " +
+                $"TreePreview=[{string.Join(" | ", preview)}]" +
+                (directories + files > preview.Count ? $"; PreviewLimit=32 (counts are complete)" : string.Empty);
+        }
+
+        private static void CountEntries(StorageFacility directory, ref int directories, ref int files)
+        {
+            foreach (Data child in directory.Children)
+            {
+                if (child is StorageFacility nested)
+                {
+                    directories++;
+                    CountEntries(nested, ref directories, ref files);
+                }
+                else
+                {
+                    files++;
+                }
+            }
+        }
+
+        private static void CollectTreePreview(
+            StorageFacility directory,
+            string parentPath,
+            List<string> preview,
+            int maximum)
+        {
+            foreach (Data child in directory.Children)
+            {
+                if (preview.Count >= maximum)
+                    return;
+
+                string path = string.IsNullOrEmpty(parentPath)
+                    ? child.Name
+                    : $"{parentPath}/{child.Name}";
+
+                if (child is StorageFacility nested)
+                {
+                    preview.Add($"DIR /{path}");
+                    if (preview.Count < maximum)
+                        CollectTreePreview(nested, path, preview, maximum);
+                }
+                else
+                {
+                    preview.Add($"FILE /{(parentPath.Length == 0 ? child.Title : parentPath + "/" + child.Title)}");
+                }
+            }
+        }
+
+        private void RecordOperation(string operation, string details)
+        {
+            Diagnostics?.Record(nameof(Librarian), "FILESYSTEM", operation, details);
+        }
 
         public Librarian(string name) : base(NormalizeRootName(name))
         {
@@ -55,6 +125,7 @@ namespace navigationshurely.terminal
 
         public void RestoreFileSystem(FileSystemSnapshot? snapshot)
         {
+            RecordOperation("RestoreFileSystem", snapshot == null ? "No snapshot supplied." : $"Entries={snapshot.Entries?.Count ?? 0}; ActiveProfile={snapshot.ActiveProfileName}");
             if (snapshot == null)
                 return;
 
@@ -290,6 +361,7 @@ namespace navigationshurely.terminal
 
         public string ChangeDirectory(string? path)
         {
+            RecordOperation("ChangeDirectory", $"path={path ?? "."}");
             if (string.IsNullOrWhiteSpace(path))
                 path = "~";
 
@@ -321,6 +393,7 @@ namespace navigationshurely.terminal
 
         public string CreateProfile(string name)
         {
+            RecordOperation("CreateProfile", $"name={name}");
             try
             {
                 ValidateName(name);
@@ -340,6 +413,7 @@ namespace navigationshurely.terminal
 
         public string SelectProfile(string name)
         {
+            RecordOperation("SelectProfile", $"name={name}");
             Data? item = GetData(name);
 
             if (item is not Profile profile)
@@ -363,6 +437,7 @@ namespace navigationshurely.terminal
         /// </summary>
         public string ResetProfile(string? profileName = null)
         {
+            RecordOperation("ResetProfile", $"profile={profileName ?? currentProfile.Name}");
             Profile? profile;
 
             if (string.IsNullOrWhiteSpace(profileName))
@@ -401,6 +476,7 @@ namespace navigationshurely.terminal
         /// </summary>
         public string ResetFileSystem()
         {
+            RecordOperation("ResetFileSystem", "Restore default_profile baseline.");
             foreach (Data child in Children.ToList())
                 RemoveData(child);
 
@@ -419,6 +495,7 @@ namespace navigationshurely.terminal
 
         public string CreateDirectory(string path, bool parents = false)
         {
+            RecordOperation("CreateDirectory", $"path={path}; parents={parents}");
             if (string.IsNullOrWhiteSpace(path))
                 return "mkdir: missing directory name.";
 
@@ -505,6 +582,7 @@ namespace navigationshurely.terminal
 
         public string Touch(string path)
         {
+            RecordOperation("Touch", $"path={path}");
             if (string.IsNullOrWhiteSpace(path))
                 return "touch: missing file name.";
 
@@ -645,6 +723,7 @@ namespace navigationshurely.terminal
             string content,
             bool append = false)
         {
+            RecordOperation("WriteFile", $"path={path}; append={append}; characters={content?.Length ?? 0}");
             ArgumentNullException.ThrowIfNull(content);
 
             if (TryResolve(path, out Data? existing, out _))
@@ -704,6 +783,7 @@ namespace navigationshurely.terminal
             bool recursive = false,
             bool force = false)
         {
+            RecordOperation("Remove", $"path={path}; recursive={recursive}; force={force}");
             if (!TryResolve(path, out Data? item, out string error))
             {
                 return force ? string.Empty : $"rm: {error}";
@@ -737,6 +817,7 @@ namespace navigationshurely.terminal
 
         public string RemoveDirectory(string path)
         {
+            RecordOperation("RemoveDirectory", $"path={path}");
             if (!TryResolve(path, out Data? item, out string error))
                 return $"rmdir: {error}";
 
@@ -773,6 +854,7 @@ namespace navigationshurely.terminal
             string destinationPath,
             bool recursive = false)
         {
+            RecordOperation("Copy", $"source={sourcePath}; destination={destinationPath}; recursive={recursive}");
             if (!TryResolve(sourcePath, out Data? source, out string error))
                 return $"cp: {error}";
 
@@ -891,6 +973,7 @@ namespace navigationshurely.terminal
 
         public string Move(string sourcePath, string destinationPath)
         {
+            RecordOperation("Move", $"source={sourcePath}; destination={destinationPath}");
             if (!TryResolve(sourcePath, out Data? source, out string error))
                 return $"mv: {error}";
 

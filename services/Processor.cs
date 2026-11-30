@@ -15,11 +15,31 @@ namespace navigationshurely.services
         private readonly Librarian _librarian;
         private readonly Func<string> _historyProvider;
         private readonly ShiftManager _shiftManager;
+        private DiagnosticsService? _diagnostics;
+
+        public DiagnosticsService? Diagnostics
+        {
+            get => _diagnostics;
+            set
+            {
+                _diagnostics = value;
+                _librarian.Diagnostics = value;
+                _shiftManager.Diagnostics = value;
+            }
+        }
+
+        public string DiagnosticsSnapshot() =>
+            $"ExitRequested={exitRequested}; PendingResponseLength={_response.Length}; WorkingDirectory={_librarian.WorkingDirectory()}; " +
+            $"ActiveProfile={_librarian.CurrentProfile.Name}";
+
+        private void RecordEvent(string eventName, string? payload = null) =>
+            _diagnostics?.RecordEvent(nameof(Processor), eventName, payload);
 
         public event Action? ExitTerminal;
         public event Action? ClearTerminal;
         public event Action<string, string>? VimRequested;
         public event Action? FreeMoveRequested;
+        public event Action? TestModeRequested;
 
         private bool exitRequested;
 
@@ -38,6 +58,7 @@ namespace navigationshurely.services
         public string Response()
         {
             string result = _response;
+            _diagnostics?.Record(nameof(Processor), "RESPONSE CONSUMED", result);
             _response = string.Empty;
             return result;
         }
@@ -52,6 +73,10 @@ namespace navigationshurely.services
 
             _response = string.Empty;
             exitRequested = false;
+            _diagnostics?.Record(nameof(Processor), "COMMAND RECEIVED",
+                $"{pieceWiseCommand.Count} token(s) received.",
+                string.Join(Environment.NewLine, pieceWiseCommand.Select(token =>
+                    $"{token.Type} '{token.Value}' @ {token.Position} len={token.Length}")));
 
             var statement = new List<Token>();
 
@@ -62,6 +87,8 @@ namespace navigationshurely.services
 
                 if (token.Type == TokenType.Semicolon)
                 {
+                    _diagnostics?.Record(nameof(Processor), "STATEMENT BOUNDARY",
+                        "Semicolon ended the current statement.", DescribeTokens(statement));
                     ProcessStatement(statement);
                     statement.Clear();
 
@@ -75,13 +102,24 @@ namespace navigationshurely.services
             }
 
             if (!exitRequested)
+            {
+                _diagnostics?.Record(nameof(Processor), "END OF INPUT",
+                    "Final statement reached EndOfInput.", DescribeTokens(statement));
                 ProcessStatement(statement);
+            }
+            _diagnostics?.Record(nameof(Processor), "PROCESS COMPLETE", "Command pipeline completed.", DiagnosticsSnapshot());
         }
+
+        private static string DescribeTokens(IEnumerable<Token> tokens) =>
+            string.Join(" | ", tokens.Select(token =>
+                $"{token.Type}:{token.Value} (pos {token.Position}, len {token.Length})"));
 
         private void ProcessStatement(List<Token> tokens)
         {
             if (tokens.Count == 0 || exitRequested)
                 return;
+
+            _diagnostics?.Record(nameof(Processor), "STATEMENT", "Processing statement.", DescribeTokens(tokens));
 
             int redirectIndex = tokens.FindIndex(
                 token => token.Type is
@@ -113,10 +151,17 @@ namespace navigationshurely.services
                     .Take(redirectIndex)
                     .ToList();
 
+                _diagnostics?.Record(nameof(Processor), "REDIRECTION", $"Operator={tokens[redirectIndex].Value}; destination={destination.Value}");
                 string output = ExecuteSimple(commandTokens);
 
                 if (exitRequested)
+                {
+                    // Exit/test terminal-control commands must still leave
+                    // their response in the normal response buffer. They do
+                    // not perform a redirected filesystem write.
+                    AddResponse(output);
                     return;
+                }
 
                 string error = _librarian.WriteFile(
                     destination.Value,
@@ -127,7 +172,9 @@ namespace navigationshurely.services
                 return;
             }
 
-            AddResponse(ExecuteSimple(tokens));
+            string statementOutput = ExecuteSimple(tokens);
+            _diagnostics?.Record(nameof(Processor), "STATEMENT RESULT", statementOutput);
+            AddResponse(statementOutput);
         }
 
         private string ExecuteSimple(List<Token> tokens)
@@ -145,6 +192,7 @@ namespace navigationshurely.services
             }
 
             string command = tokens[0].Value;
+            _diagnostics?.Record(nameof(Processor), "EXECUTE", $"Command={command}", DescribeTokens(tokens));
 
             List<string> args = tokens
                 .Skip(1)
@@ -160,11 +208,13 @@ namespace navigationshurely.services
                 case "exit":
                 case "quit":
                     exitRequested = true;
+                    RecordEvent(nameof(ExitTerminal), $"Command={command}");
                     ExitTerminal?.Invoke();
                     return string.Empty;
 
                 case "clear":
                 case "cls":
+                    RecordEvent(nameof(ClearTerminal));
                     ClearTerminal?.Invoke();
                     return string.Empty;
 
@@ -187,6 +237,7 @@ namespace navigationshurely.services
                     if (args.Count != 0)
                         return "Usage: freemove";
 
+                    RecordEvent(nameof(FreeMoveRequested));
                     FreeMoveRequested?.Invoke();
                     return "Entering free-move layout editor...";
 
@@ -339,6 +390,18 @@ namespace navigationshurely.services
 
                 case "wc":
                     return ExecuteWc(args);
+
+                case "test":
+                    if (args.Count != 0)
+                        return "Usage: test";
+
+                    // Treat test mode as a terminal-control command: any later
+                    // semicolon-separated statements are intentionally skipped,
+                    // but this statement's response is still collected normally.
+                    exitRequested = true;
+                    RecordEvent(nameof(TestModeRequested), "User entered the test command.");
+                    TestModeRequested?.Invoke();
+                    return "Entering test diagnostics mode...";
 
                 default:
                     return $"{command}: command not found.";
@@ -841,6 +904,7 @@ namespace navigationshurely.services
             if (VimRequested == null)
                 return "vim: editor interface is unavailable.";
 
+            RecordEvent(nameof(VimRequested), $"path={path}; initialCharacters={content.Length}");
             VimRequested.Invoke(path, content);
 
             return string.Empty;
@@ -1367,6 +1431,7 @@ namespace navigationshurely.services
             if (string.IsNullOrEmpty(response))
                 return;
 
+            _diagnostics?.Record(nameof(Processor), "RESPONSE", response);
             if (!string.IsNullOrEmpty(_response))
                 _response += Environment.NewLine;
 

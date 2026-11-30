@@ -3,6 +3,7 @@ using BibleApp.Data;
 using navigationshurely.services;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Windows.Media;
 using System.DirectoryServices;
@@ -41,6 +42,8 @@ public class BibleNavigator
     private EntireCommandStatus validityCheck;
     private Dictionary<int, VerseReference> markedVerses;
     private readonly AliasCatalogue _aliasCatalog;
+
+    public DiagnosticsService? Diagnostics { get; set; }
 
     public event Action? HelpRequested;
     public event Action? CopyVerseText;
@@ -83,6 +86,44 @@ public class BibleNavigator
         this.markedVerses = markedVerses ?? new Dictionary<int, VerseReference>();
     }
 
+    /// <summary>Returns a read-only summary without exposing mutable bookmark or
+    /// result collections and without invoking the consuming CommandColor API.</summary>
+    public string DiagnosticsSnapshot()
+    {
+        string request = userRequest == null
+            ? "<none>"
+            : $"Text=\"{userRequest.SearchText}\", Translation={userRequest.TranslationId}, Mode={userRequest.SearchMode}, " +
+              $"Book={userRequest.BookId?.ToString() ?? "*"}, Chapter={userRequest.Chapter?.ToString() ?? "*"}, " +
+              $"Verse={userRequest.Verse?.ToString() ?? "*"}, Testament={userRequest.Testament?.ToString() ?? "*"}, " +
+              $"CaseSensitive={userRequest.CaseSensitive}";
+
+        string marks = markedVerses.Count == 0
+            ? "<none>"
+            : string.Join(", ", markedVerses.Take(12).Select(pair =>
+                $"{(char)pair.Key}={pair.Value.BookId}:{pair.Value.Chapter}:{pair.Value.VerseNumber}"));
+
+        System.Windows.Media.Color colour = validityCheck switch
+        {
+            EntireCommandStatus.Incomplete => System.Windows.Media.Color.FromRgb(85, 200, 208),
+            EntireCommandStatus.Invalid => System.Windows.Media.Color.FromRgb(255, 107, 120),
+            EntireCommandStatus.Valid => System.Windows.Media.Color.FromRgb(142, 214, 165),
+            _ => System.Windows.Media.Color.FromRgb(197, 206, 216)
+        };
+
+        return $"Verse={CurrentVerse.BookId}:{CurrentVerse.Chapter}:{CurrentVerse.VerseNumber} ({CurrentVerse}); " +
+            $"Translation={_database.TranslationNumber()} / {_database.TranslationName()}; " +
+            $"SearchQuery=\"{searchQuery}\"; SearchPortion=\"{searchPortion}\"; SearchRequest=[{request}]; " +
+            $"Results={locatedVerses.Count}; FilteredResults={filteringListedVerses.Count}; " +
+            $"SelectedResultIndex={choiceVerseIndex}; HistoryIndex={indexVisited}; HistorySize={History.Count}; " +
+            $"HistoryLimit={maxUndos}; Marks={markedVerses.Count} [{marks}]; " +
+            $"GlobalInterfaceVisible={isGlobalUiVisible}; Validity={validityCheck}; CommandColour={colour}";
+    }
+
+    private void RecordEvent(string eventName, string? payload = null)
+    {
+        Diagnostics?.RecordEvent(nameof(BibleNavigator), eventName, payload);
+    }
+
     //==========================================================================================================================
     //                                                 ACTUAL NAVIGATION METHODS!
     //==========================================================================================================================
@@ -94,6 +135,11 @@ public class BibleNavigator
 
     public void ProcessCommand(Command command)
     {
+        if (Diagnostics?.IsCollecting == true)
+        {
+            Diagnostics.Record(nameof(BibleNavigator), "COMMAND RECEIVED",
+                $"Mode={command.Mode}, Direction={command.Direction}, Quantity={command.Quantity}, SearchText=\"{command.SearchText}\"");
+        }
         validityCheck = EntireCommandStatus.Valid;
         switch (command.Mode)
         {
@@ -121,6 +167,9 @@ public class BibleNavigator
                 ProcessSearchCommand(command);
                 break;
         }
+
+        if (Diagnostics?.IsCollecting == true)
+            Diagnostics.Record(nameof(BibleNavigator), "NAVIGATION STATE", "Command processing completed.", DiagnosticsSnapshot());
     }
 
     private void ProcessVerseCommand(Command command)
@@ -210,6 +259,7 @@ public class BibleNavigator
             return;
 
         userRequest = ParseSearch(search);
+        RecordEvent(nameof(FiltersHaveChanged), $"Search request: {userRequest?.SearchText}");
         FiltersHaveChanged?.Invoke();
 
         if (command.Quantity == 0)
@@ -241,32 +291,40 @@ public class BibleNavigator
 
                     case 300:
                         isGlobalUiVisible = !isGlobalUiVisible;
+                        RecordEvent(nameof(SearchUiVisibilityChanged), $"visible={isGlobalUiVisible}");
                         SearchUiVisibilityChanged?.Invoke(isGlobalUiVisible);
                         break;
 
                     case 400:
                         // KeepCurrentVerse();
+                        RecordEvent(nameof(HelpRequested));
                         HelpRequested?.Invoke();
                         break;
 
                     case 500:
+                        RecordEvent(nameof(CopyVerseText), CurrentVerse.ToString());
                         CopyVerseText?.Invoke();
                         break;
 
                     case 600:
+                        RecordEvent(nameof(CopyVerseName), CurrentVerse.ToString());
                         CopyVerseName?.Invoke();
                         break;
 
                     case 700:
+                        RecordEvent(nameof(ChangeBackgroundPlease), "Direction=Up");
                         ChangeBackgroundPlease?.Invoke(Direct.Up);
                         break;
                     case 800:
+                        RecordEvent(nameof(ChangeBackgroundPlease), "Direction=Down");
                         ChangeBackgroundPlease?.Invoke(Direct.Down);
                         break;
                     case 900:
+                        RecordEvent(nameof(CopyBothTitleAndText), CurrentVerse.ToString());
                         CopyBothTitleAndText?.Invoke();
                         break;
                     case 1000:
+                        RecordEvent(nameof(InterfaceChange), "Layout toggle requested");
                         InterfaceChange?.Invoke();
                         break;
                     default:
@@ -298,7 +356,9 @@ public class BibleNavigator
                 {
                     searchPortion = command.SearchText;
                     UpdateFilteredVerses();
+                    RecordEvent(nameof(DisplaySearchResults), $"mode={command.Mode}; filtered={filteringListedVerses.Count}");
                     DisplaySearchResults?.Invoke(command.Mode);
+                    RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
                     UserScrolledSomewhere?.Invoke();
                 }
                 break;
@@ -400,6 +460,12 @@ public class BibleNavigator
             oldVerse.Selected = false;
 
         locatedVerses = _database.Search(userRequest) ?? new List<Verse>();
+        if (Diagnostics?.IsCollecting == true)
+        {
+            Diagnostics.Record(nameof(BibleNavigator), "SEARCH RESULTS",
+                $"Search completed: {locatedVerses.Count} result(s).",
+                $"Query=\"{searchQuery}\"; Request={DiagnosticsSnapshot()}");
+        }
         filteringListedVerses = locatedVerses;
         searchPortion = string.Empty;
         choiceVerseIndex = 0;
@@ -407,7 +473,9 @@ public class BibleNavigator
         if (filteringListedVerses.Count > 0)
             filteringListedVerses[0].Selected = true;
 
+        RecordEvent(nameof(DisplaySearchResults), $"mode={State.Choice}; results={locatedVerses.Count}");
         DisplaySearchResults?.Invoke(State.Choice);
+        RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
         UserScrolledSomewhere?.Invoke();
     }
 
@@ -451,6 +519,7 @@ public class BibleNavigator
         filteringListedVerses[choiceVerseIndex].Selected = false;
         choiceVerseIndex = newIndex;
         filteringListedVerses[choiceVerseIndex].Selected = true;
+        RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
         UserScrolledSomewhere?.Invoke();
     }
 
@@ -469,6 +538,7 @@ public class BibleNavigator
             ? filteringListedVerses.Count - 1
             : 0;
         filteringListedVerses[choiceVerseIndex].Selected = true;
+        RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
         UserScrolledSomewhere?.Invoke();
     }
 
@@ -1077,6 +1147,11 @@ public class BibleNavigator
 
     private void Visit(Verse verse)
     {
+        if (Diagnostics?.IsCollecting == true)
+        {
+            Diagnostics.Record(nameof(BibleNavigator), "HISTORY",
+                $"Visit {verse.BookId}:{verse.Chapter}:{verse.VerseNumber}");
+        }
         var location = new VerseKey(
             verse.BookId,
             verse.Chapter,

@@ -1,5 +1,5 @@
 ﻿<?xml version='1.0' encoding='utf-8'?>
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:d="http://schemas.microsoft.com/expression/blend/2008" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:local="clr-namespace:navigationshurely" xmlns:svc="clr-namespace:navigationshurely.services" x:Class="navigationshurely.MainWindow" mc:Ignorable="d" Title="NavigationShurely 6.4" Height="450" Width="800" WindowStyle="None" WindowState="Maximized" ResizeMode="NoResize" UseLayoutRounding="True" SnapsToDevicePixels="True">
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:d="http://schemas.microsoft.com/expression/blend/2008" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:local="clr-namespace:navigationshurely" xmlns:svc="clr-namespace:navigationshurely.services" x:Class="navigationshurely.MainWindow" mc:Ignorable="d" Title="NavigationShurely 6.7" Height="450" Width="800" WindowStyle="None" WindowState="Maximized" ResizeMode="NoResize" UseLayoutRounding="True" SnapsToDevicePixels="True">
     <Window.Resources>
         <svc:LayoutScaleConverter x:Key="LayoutScaleConverter"/>
 
@@ -454,17 +454,19 @@
                     <TextBlock Text="HUD" Foreground="White" FontFamily="Consolas" FontWeight="Bold" FontSize="11"/>
                 </Border>
             </Grid>
-
-            <!--
-                Future diagnostics surface. Visibility is intentionally driven
-                only by KingState.TestControlsVisibility; command activation,
-                event collection and log rendering are not implemented here.
-            -->
+            <!-- Visual bounds overlay: automatically visible during test mode. -->
+            <Canvas x:Name="testBoundsOverlay"
+                    Width="1920"
+                    Height="1080"
+                    Panel.ZIndex="899"
+                    Visibility="{Binding TestControlsVisibility, Mode=OneWay}"
+                    IsHitTestVisible="False"/>
+            <!-- Runtime-only, non-modal diagnostics console. -->
             <Border x:Name="testControlsPanel"
                     Canvas.Left="26"
-                    Canvas.Top="824"
-                    Width="430"
-                    Height="226"
+                    Canvas.Top="404"
+                    Width="900"
+                    Height="650"
                     Panel.ZIndex="900"
                     Visibility="{Binding TestControlsVisibility, Mode=OneWay}"
                     Background="#E60A1420"
@@ -484,21 +486,39 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" Orientation="Vertical">
                             <TextBlock Text="TEST CONSOLE"
                                        Foreground="#FF54C8FF"
                                        FontFamily="Consolas"
-                                       FontSize="15"
+                                       FontSize="19"
                                        FontWeight="Bold"/>
-                            <TextBlock Text="NAVIGATIONSHURELY 6.4  /  DIAGNOSTICS"
+                            <TextBlock Text="NAVIGATIONSHURELY 6.7  /  LIVE DIAGNOSTICS"
                                        Foreground="#FF91A8B8"
                                        FontFamily="Consolas"
-                                       FontSize="9"
+                                       FontSize="11"
                                        Margin="0,3,0,0"/>
                         </StackPanel>
-                        <Button x:Name="testPanelExitButton"
+                        <Button x:Name="testKeyboardToggleButton"
                                 Grid.Column="1"
+                                Content="KEYS"
+                                Click="TestKeyboardToggle_Click"
+                                Foreground="#FFEAF6FF"
+                                Background="#FF182B3A"
+                                BorderBrush="#FF36576C"
+                                BorderThickness="1"
+                                FontFamily="Consolas"
+                                FontSize="11"
+                                FontWeight="Bold"
+                                Padding="9,5"
+                                MinWidth="54"
+                                Margin="0,0,7,0"
+                                VerticalAlignment="Top"
+                                Cursor="Hand"
+                                ToolTip="Show keyboard history"/>
+                        <Button x:Name="testPanelExitButton"
+                                Grid.Column="2"
                                 Content="CLOSE"
                                 Click="TestPanelExit_Click"
                                 Foreground="#FFEAF6FF"
@@ -506,7 +526,7 @@
                                 BorderBrush="#FF36576C"
                                 BorderThickness="1"
                                 FontFamily="Consolas"
-                                FontSize="9"
+                                FontSize="11"
                                 FontWeight="Bold"
                                 Padding="9,5"
                                 MinWidth="54"
@@ -515,35 +535,68 @@
                                 ToolTip="Exit test mode"/>
                     </Grid>
 
-                    <Border Grid.Row="1"
-                            Background="#B807101A"
-                            BorderBrush="#553C6075"
-                            BorderThickness="1"
-                            CornerRadius="4"
-                            Padding="8">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto"
+                    <Grid Grid.Row="1">
+                        <ScrollViewer x:Name="testLogScrollViewer"
+                                      VerticalScrollBarVisibility="Auto"
                                       HorizontalScrollBarVisibility="Disabled">
                             <Grid>
-                                <ItemsControl x:Name="testLogItems"/>
+                                <ItemsControl x:Name="testLogItems">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding DisplayText}"
+                                                       Foreground="#FFD7E7F1"
+                                                       FontFamily="Consolas"
+                                                       FontSize="12"
+                                                       TextWrapping="Wrap"
+                                                       Margin="0,2,0,4"/>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
                                 <TextBlock x:Name="testLogEmptyState"
                                            Text="AWAITING DIAGNOSTIC EVENTS"
                                            Foreground="#FF6F8798"
                                            FontFamily="Consolas"
-                                           FontSize="10"
+                                           FontSize="13"
                                            VerticalAlignment="Center"
                                            HorizontalAlignment="Center"
                                            IsHitTestVisible="False"/>
                             </Grid>
                         </ScrollViewer>
-                    </Border>
+                        <Border x:Name="testKeyboardPanel"
+                                Visibility="Collapsed"
+                                Background="#F007101A"
+                                BorderBrush="#FF36576C"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="8"
+                                VerticalAlignment="Bottom"
+                                Height="210">
+                            <ScrollViewer x:Name="testKeyboardScrollViewer"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled">
+                                <ItemsControl x:Name="testKeyboardItems">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding DisplayText}"
+                                                       Foreground="#FFD7E7F1"
+                                                       FontFamily="Consolas"
+                                                       FontSize="12"
+                                                       TextWrapping="Wrap"
+                                                       Margin="0,2,0,6"/>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                        </Border>
+                    </Grid>
 
                     <Grid Grid.Row="2" Margin="0,9,0,0">
-                        <TextBlock Text="LOG STREAM"
+                        <TextBlock Text="EVENT STREAM  /  KEY HISTORY IS SEPARATE"
                                    Foreground="#FF6F8798"
                                    FontFamily="Consolas"
-                                   FontSize="9"
+                                   FontSize="10"
                                    VerticalAlignment="Center"/>
-                        <TextBlock Text="AWAITING EVENT SOURCE"
+                        <TextBlock x:Name="testDiagnosticsRetention"
                                    Foreground="#FF6F8798"
                                    FontFamily="Consolas"
                                    FontSize="9"

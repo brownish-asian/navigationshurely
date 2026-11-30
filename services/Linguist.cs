@@ -40,6 +40,8 @@ namespace navigationshurely.services
         private bool searchResultsAvailable;
         private readonly AliasCatalogue _aliasCatalog;
 
+        public DiagnosticsService? Diagnostics { get; set; }
+
         public event Action? AdminSession;
         public event Action<bool>? SearchUiVisibilityChanged;
         public event Action<bool>? ShowMarks;
@@ -55,6 +57,39 @@ namespace navigationshurely.services
             wholeQueryWithCommas = ",,,,,lt,os,mf";
             lastSubmittedSearch = wholeQueryWithCommas;
             _aliasCatalog = aliasCatalog;
+        }
+
+        /// <summary>Read-only parser state for diagnostics. This deliberately avoids
+        /// CommandColor(), CurrentCommandInfo() and TakeCommand(), all of which
+        /// can mutate or consume presentation/command state.</summary>
+        public string DiagnosticsSnapshot()
+        {
+            string commandDetails = command == null
+                ? "<none>"
+                : $"Mode={command.Mode}, Direction={command.Direction}, Quantity={command.Quantity}, SearchText=\"{command.SearchText}\"";
+
+            Color color = validity switch
+            {
+                EntireCommandStatus.Incomplete => Color.FromRgb(85, 200, 208),
+                EntireCommandStatus.Invalid => Color.FromRgb(255, 107, 120),
+                EntireCommandStatus.Valid => Color.FromRgb(142, 214, 165),
+                _ => Color.FromRgb(197, 206, 216)
+            };
+
+            return $"NavigationState={state}; ParserState={parseState}; Validity={validity}; " +
+                $"CommandColourClassic={color}; CommandColourGuided={(validity == EntireCommandStatus.Valid && justANormalStateChange ? Color.FromArgb(0x55, 0x07, 0x13, 0x20) : color)}; " +
+                $"JustANormalStateChange={justANormalStateChange}; PendingCommand={commandDetails}; " +
+                $"CommandBuffer=\"{commandBuffer}\"; ChoiceBuffer=\"{choiceCommandBuffer}\"; " +
+                $"CommandDisplayBuffer=\"{commandString}\"; Quantifier={quantifier}; " +
+                $"ActiveFilter={activeFilter?.ToString() ?? "<none>"}; SearchQuery=\"{searchQuery}\"; " +
+                $"SearchDraft=\"{wholeQueryWithCommas}\"; LastSubmittedSearch=\"{lastSubmittedSearch}\"; " +
+                $"SearchResultsAvailable={HasCurrentSearchResults}; NormalChoosingMode={normalChoosingMode}; " +
+                $"AdminUnlockAllowed={isAllowed}; PreviousStateBeforeSearch={previousStateBeforeSearch}";
+        }
+
+        private void RecordEvent(string eventName, string? payload = null)
+        {
+            Diagnostics?.RecordEvent(nameof(Linguist), eventName, payload);
         }
 
         public string CurrentCommandInfo()
@@ -441,7 +476,35 @@ namespace navigationshurely.services
 
 
         //MAIN INPUT HANDLER
+        private static string FormatDiagnosticCharacter(char value) => value switch
+        {
+            ' ' => "SPACE",
+            '{' => "BACKSPACE",
+            '|' => "ESCAPE",
+            '_' => "ENTER",
+            '[' => "TAB",
+            '\u0001' => "CTRL+F",
+            '\u0002' => "CTRL+B",
+            '\u0003' => "SHIFT+TAB",
+            '\u0005' => "CTRL+Q",
+            '\u0006' => "CTRL+BACKSPACE",
+            '<' => "CTRL+D",
+            '>' => "CTRL+U",
+            _ => value.ToString()
+        };
+
         public EntireCommandStatus Feed(char k)
+        {
+            EntireCommandStatus result = FeedCore(k);
+            if (Diagnostics?.IsCollecting == true)
+            {
+                Diagnostics.Record(nameof(Linguist), "PARSER",
+                    $"Input '{FormatDiagnosticCharacter(k)}' => {result}", DiagnosticsSnapshot());
+            }
+            return result;
+        }
+
+        private EntireCommandStatus FeedCore(char k)
         {
             AddCharToCommandInfo(k);
 
@@ -453,6 +516,7 @@ namespace navigationshurely.services
             if (parseState == ParseState.TeleportingToMark)
             {
                 command = new Command { Mode = State.S, Quantity = -1 * (int)k, Direction = Direct.Absolute };
+                RecordEvent(nameof(ShowMarks), "visible=False");
                 ShowMarks?.Invoke(false);
                 validity = EntireCommandStatus.Valid;
                 return validity;
@@ -470,6 +534,7 @@ namespace navigationshurely.services
             }
             else if (k == '\'')
             {
+                RecordEvent(nameof(ShowMarks), "visible=True (mark selection started)");
                 ShowMarks?.Invoke(true);
                 parseState = ParseState.TeleportingToMark;
                 validity = EntireCommandStatus.Incomplete;
@@ -1482,6 +1547,7 @@ namespace navigationshurely.services
             command = new Command { Mode = State.Query, Quantity = 0, Direction = Direct.Absolute, SearchText = wholeQueryWithCommas };
             if (isAllowed)
             {
+                RecordEvent(nameof(AdminSession), "special admin query submitted");
                 AdminSession?.Invoke();
                 validity = EntireCommandStatus.Valid;
                 return validity;
@@ -1523,8 +1589,9 @@ namespace navigationshurely.services
                 lastSubmittedSearch,
                 StringComparison.Ordinal);
 
-            PressEnterVisibilityChanged?.Invoke(
-                canSubmitFromCurrentState && hasUnsubmittedChanges);
+            bool enterVisible = canSubmitFromCurrentState && hasUnsubmittedChanges;
+            RecordEvent(nameof(PressEnterVisibilityChanged), $"visible={enterVisible}");
+            PressEnterVisibilityChanged?.Invoke(enterVisible);
         }
 
         // Leaves Query / Filter / Choice mode through the same cleanup path
@@ -1545,6 +1612,7 @@ namespace navigationshurely.services
             commandString = string.Empty;
             searchResultsAvailable = false;
             NotifySearchDraftVisibilityChanged();
+            RecordEvent(nameof(SearchUiVisibilityChanged), "visible=False (search mode exited)");
             SearchUiVisibilityChanged?.Invoke(false);
             validity = EntireCommandStatus.Valid;
         }
@@ -1562,6 +1630,7 @@ namespace navigationshurely.services
             normalChoosingMode = true;
 
             EnterQueryState();
+            RecordEvent(nameof(SearchUiVisibilityChanged), "visible=True (search mode entered)");
             SearchUiVisibilityChanged?.Invoke(true);
         }
 
@@ -1640,7 +1709,10 @@ namespace navigationshurely.services
                 parseState == ParseState.TeleportingToMark;
 
             if (leavingMarkSelection)
+            {
+                RecordEvent(nameof(ShowMarks), "visible=False");
                 ShowMarks?.Invoke(false);
+            }
 
             state = target;
             previousStateBeforeSearch = target;
@@ -1654,6 +1726,7 @@ namespace navigationshurely.services
             if (leavingSearch)
             {
                 NotifySearchDraftVisibilityChanged();
+                RecordEvent(nameof(SearchUiVisibilityChanged), "visible=False (search mode exited)");
                 SearchUiVisibilityChanged?.Invoke(false);
             }
 

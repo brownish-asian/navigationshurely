@@ -40,11 +40,22 @@ namespace navigationshurely
 
         private KingState kingState;
         private Librarian librarian;
+        private readonly DiagnosticsService? _diagnostics;
 
-        public AdminWindow(KingState kingState, Librarian librarian)
+        public event Action? TestModeRequested;
+
+        public string DiagnosticsSnapshot() =>
+            $"{processor.DiagnosticsSnapshot()}; TranscriptRows={_organiser.Transcript.Count}; " +
+            $"HistoryEntries={_organiser.History.Count}; VimOpen={_vimEditor != null}; " +
+            $"VimMode={_vimEditor?.Mode.ToString() ?? "<closed>"}; Visible={IsVisible}; " +
+            $"InputBuffer=\"{_inputHandler.CommandString()}\"";
+
+        public AdminWindow(KingState kingState, Librarian librarian, DiagnosticsService? diagnostics = null)
         {
             InitializeComponent();
             PreviewKeyDown += AdminWindow_PreviewKeyDown;
+            VimCommandInput.PreviewTextInput += VimCommandInput_PreviewTextInput;
+            _diagnostics = diagnostics;
             TerminalOutput.ItemsSource = _organiser.Transcript;
             this.kingState = kingState;
             this.librarian = librarian;
@@ -53,7 +64,11 @@ namespace navigationshurely
             _inputHandler.WorkingDirectoryProvider =
     librarian.WorkingDirectory;
 
-            processor = new Processor(librarian, _organiser.GetAllCommands);
+            processor = new Processor(librarian, _organiser.GetAllCommands)
+            {
+                Diagnostics = _diagnostics
+            };
+            _tokeniser.Diagnostics = _diagnostics;
 
             TerminalCompleter completer = new TerminalCompleter(librarian);
 
@@ -64,11 +79,45 @@ namespace navigationshurely
             processor.ClearTerminal += _organiser.ClearScreen;
             processor.VimRequested += OpenVimEditor;
             processor.FreeMoveRequested += QueueFreeMoveRequested;
+            processor.TestModeRequested += QueueTestModeRequested;
 
             UpdateCommandLine();
             AdminInputDisplay.Focus();
 
             _inputHandler.PassTheMessageToSession += SendOffToZsh;
+        }
+
+        /// <summary>
+        /// Hides the modeless terminal after a completed test command. The
+        /// instance is retained so transcript/history/Vim state survive.
+        /// </summary>
+        public void HideForTestMode()
+        {
+            if (!IsVisible)
+                return;
+
+            _diagnostics?.Record(nameof(AdminWindow), "WINDOW", "Terminal hidden for test mode.",
+                "The window instance is retained; terminal transcript and Vim state remain in memory.");
+            Hide();
+        }
+
+        private void QueueTestModeRequested()
+        {
+            // Begin capturing now so Processor.Response(), transcript append,
+            // input cleanup and the final scroll are all part of the session.
+            _diagnostics?.StartSession();
+
+            // SendOffToZsh still needs to consume Processor.Response(), append
+            // it to the transcript, clear the input and scroll to the bottom.
+            // The owner transition therefore runs only after this input event.
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (IsVisible)
+                {
+                    _diagnostics?.Record(nameof(AdminWindow), "WINDOW", "Test-mode handoff dispatched.");
+                    TestModeRequested?.Invoke();
+                }
+            }));
         }
 
         /// <summary>
@@ -219,6 +268,7 @@ namespace navigationshurely
 
         private void OpenVimEditor(string path, string content)
         {
+            _diagnostics?.Record(nameof(AdminWindow), "VIM", $"Open requested: {path}");
             if (_vimEditor != null)
                 return;
 
@@ -474,6 +524,7 @@ namespace navigationshurely
 
         private void VimBuffer_PreviewTextInput(object sender, TextCompositionEventArgs e)
         {
+            _diagnostics?.RecordTextInput("Vim", e.Text, e.OriginalSource);
             if (_vimEditor == null)
                 return;
 
@@ -530,6 +581,11 @@ namespace navigationshurely
             }
         }
 
+        private void VimCommandInput_PreviewTextInput(object sender, TextCompositionEventArgs e)
+        {
+            _diagnostics?.RecordTextInput("Vim Command", e.Text, e.OriginalSource);
+        }
+
         private void CloseVimEditor()
         {
             _vimEditor = null;
@@ -545,14 +601,9 @@ namespace navigationshurely
 
         private void AdminWindow_PreviewKeyDown(object sender, KeyEventArgs e)
         {
-            // Match MainWindow's global Ctrl+Q exit shortcut even while the
-            // elevated terminal or its Vim editor owns keyboard focus.
-            //if (e.Key == Key.Q &&
-            //  (Keyboard.Modifiers & ModifierKeys.Control) != 0)
-            //{
-            //  e.Handled = true;
-            //Application.Current?.Shutdown();
-            //}
+            // Window-level tunnelling sees every terminal child surface exactly
+            // once, including read-only prompt, Vim buffer and Vim command line.
+            _diagnostics?.RecordKey("Terminal", e);
         }
 
         private void AdminInputDisplay_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -563,7 +614,7 @@ namespace navigationshurely
 
         private void AdminInputDisplay_PreviewTextInput(object sender, TextCompositionEventArgs e)
         {
-
+            _diagnostics?.RecordTextInput("Terminal", e.Text, e.OriginalSource);
         }
 
         private void AdminScreen_Loaded(object sender, RoutedEventArgs e)
@@ -598,20 +649,28 @@ namespace navigationshurely
                 return;
             }
 
+            _diagnostics?.Record(nameof(AdminWindow), "TERMINAL SUBMISSION", userCommand,
+                $"WorkingDirectory={librarian.WorkingDirectory()}; VimOpen={_vimEditor != null}");
             _organiser.AddCommand(userCommand);
 
             try
             {
                 List<Token> command = _tokeniser.ParseToken(userCommand);
+                _diagnostics?.Record(nameof(AdminWindow), "TOKENISER OUTPUT",
+                    $"{command.Count} token(s) returned.",
+                    string.Join(Environment.NewLine, command.Select(token =>
+                        $"{token.Type} '{token.Value}' @ {token.Position} len={token.Length}")));
 
                 processor.ProcessCommand(command);
 
                 string response = processor.Response();
 
                 _organiser.AddResponse(response);
+                _diagnostics?.Record(nameof(AdminWindow), "TERMINAL RESPONSE", response);
             }
             catch (Exception ex)
             {
+                _diagnostics?.Record(nameof(AdminWindow), "ERROR", "Terminal command failed.", ex.ToString());
                 _organiser.AddResponse($"Error: {ex.Message}");
             }
 
@@ -619,6 +678,12 @@ namespace navigationshurely
             UpdateCommandLine();
 
             ScrollTerminalToBottom();
+            if (_diagnostics?.IsCollecting == true)
+            {
+                _diagnostics.Record(nameof(AdminWindow), "TERMINAL STATE",
+                    "Input cleaned and transcript updated.",
+                    $"TranscriptRows={_organiser.Transcript.Count}; HistoryEntries={_organiser.History.Count}; {librarian.DiagnosticsSnapshot()}");
+            }
         }
 
         private void ScrollTerminalToBottom()

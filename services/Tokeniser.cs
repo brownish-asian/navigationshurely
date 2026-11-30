@@ -1,15 +1,40 @@
 ﻿using navigationshurely.models;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 
 namespace navigationshurely.services
 {
     public class Tokeniser
     {
+        public DiagnosticsService? Diagnostics { get; set; }
+
         public List<Token> ParseToken(string input)
         {
             ArgumentNullException.ThrowIfNull(input);
+            try
+            {
+                List<Token> tokens = ParseTokenCore(input);
+                if (Diagnostics?.IsCollecting == true)
+                {
+                    Diagnostics.Record(nameof(Tokeniser), "TOKENISED",
+                        $"Parsed {tokens.Count} token(s) from {input.Length} character(s).",
+                        string.Join(Environment.NewLine, tokens.Select(token =>
+                            $"{token.Type}: \"{token.Value}\" @ {token.Position}, length={token.Length}")));
+                }
+                return tokens;
+            }
+            catch (Exception ex)
+            {
+                if (Diagnostics?.IsCollecting == true)
+                    Diagnostics.Record(nameof(Tokeniser), "ERROR", "Tokenisation failed.", ex.ToString());
+                throw;
+            }
+        }
+
+        private List<Token> ParseTokenCore(string input)
+        {
 
             var tokens = new List<Token>();
             int i = 0;
