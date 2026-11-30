@@ -732,7 +732,7 @@ namespace navigationshurely.services
                             return ToggleUI();
                         case 'f':
                             return HelpWasRequested();
-                        case 'y':
+                        case 'Y':
                             parseState = ParseState.CopyingSomething;
                             validity = EntireCommandStatus.Incomplete;
                             return validity;

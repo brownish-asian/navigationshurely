@@ -111,7 +111,21 @@ namespace navigationshurely.services
                 "--foreground" or "--background" or "--border" or
                 "--borderbrush" or "--accent";
 
-            return isColourCommand && isColourOption;
+            if (isColourCommand && isColourOption)
+                return true;
+
+            // design set <name> <colour-property> #AARRGGBB
+            // Hex colours begin with '#', which otherwise starts a comment.
+            // Recognise them only in the known colour-property position so
+            // ordinary terminal comments retain their existing behaviour.
+            if (command == "design" && tokens.Count - commandStart >= 4 &&
+                tokens[commandStart + 1].Value.Equals("set", StringComparison.OrdinalIgnoreCase))
+            {
+                return option is "foreground" or "fg" or
+                    "background" or "fill" or "border" or "stroke" or "shadowcolor";
+            }
+
+            return false;
         }
 
         private static bool IsHexColourToken(string input, int start)

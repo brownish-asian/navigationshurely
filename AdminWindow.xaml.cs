@@ -43,6 +43,8 @@ namespace navigationshurely
         private readonly DiagnosticsService? _diagnostics;
 
         public event Action? TestModeRequested;
+        public event Func<string, string?>? ImagePasteRequested;
+        public event Action<string>? SetBackgroundRequested;
 
         public string DiagnosticsSnapshot() =>
             $"{processor.DiagnosticsSnapshot()}; TranscriptRows={_organiser.Transcript.Count}; " +
@@ -80,6 +82,8 @@ namespace navigationshurely
             processor.VimRequested += OpenVimEditor;
             processor.FreeMoveRequested += QueueFreeMoveRequested;
             processor.TestModeRequested += QueueTestModeRequested;
+            processor.ImagePasteRequested += name => ImagePasteRequested?.Invoke(name);
+            processor.SetBackgroundRequested += path => SetBackgroundRequested?.Invoke(path);
 
             UpdateCommandLine();
             AdminInputDisplay.Focus();

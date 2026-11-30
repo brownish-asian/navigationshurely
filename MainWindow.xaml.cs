@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -41,7 +42,7 @@ namespace navigationshurely
         private const double MaxManualVerseFontSize = 150;
         private const double VerseFontSizeStep = 2;
 
-        private static readonly string[] Backgrounds =
+        private static readonly string[] BuiltInBackgrounds =
         {
             "images/dbw59.jpg",
             "images/dbw02.jpg",
@@ -82,6 +83,8 @@ namespace navigationshurely
         private readonly KingState kingState;
         private readonly ShiftManager shiftManager;
         private readonly LayoutEditor layoutEditor;
+        private readonly CustomDesignRenderer customDesignRenderer;
+        private Profile? _renderedProfile;
 
         // The admin terminal remains alive while its visual is hidden for free-move.
         private AdminWindow? activeAdminWindow;
@@ -205,11 +208,33 @@ namespace navigationshurely
                     MessageBoxImage.Warning);
             }
 
+            Profile initialProfile = librarian.CurrentProfile;
+            string initialBackground = initialProfile.BackgroundImagePath;
+            bool initialIsBuiltin = BuiltInBackgrounds.Contains(initialBackground, StringComparer.OrdinalIgnoreCase);
+            bool initialIsProfileImage = initialProfile.Designs.Any(design =>
+                design.Kind == DesignKind.Image &&
+                string.Equals(design.ImagePath, initialBackground, StringComparison.OrdinalIgnoreCase));
+            if (string.IsNullOrWhiteSpace(initialBackground) || !File.Exists(initialBackground) ||
+                (!initialIsBuiltin && !initialIsProfileImage))
+            {
+                initialBackground = !string.IsNullOrWhiteSpace(plumber.LastImageFilePath) &&
+                                    File.Exists(plumber.LastImageFilePath) &&
+                                    (BuiltInBackgrounds.Contains(plumber.LastImageFilePath, StringComparer.OrdinalIgnoreCase) ||
+                                     initialProfile.Designs.Any(design => design.Kind == DesignKind.Image &&
+                                         string.Equals(design.ImagePath, plumber.LastImageFilePath, StringComparison.OrdinalIgnoreCase)))
+                    ? plumber.LastImageFilePath
+                    : BuiltInBackgrounds[0];
+            }
+            initialProfile.BackgroundImagePath = initialBackground;
+
             kingState = new KingState(librarian)
             {
                 Diagnostics = _diagnostics
             };
             DataContext = kingState;
+            customDesignRenderer = new CustomDesignRenderer(MainCanvas);
+            customDesignRenderer.Refresh(librarian.CurrentProfile);
+            _renderedProfile = librarian.CurrentProfile;
 
             shiftManager = new ShiftManager(librarian)
             {
@@ -265,9 +290,17 @@ namespace navigationshurely
             kingState.PropertyChanged += KingState_PropertyChanged;
             kingState.ConfigurationChanged += KingState_ConfigurationChanged;
 
-            backgroundImagePath = plumber.LastImageFilePath;
-            BackgroundBrush.ImageSource = new BitmapImage(
-                new Uri(backgroundImagePath, UriKind.Relative));
+            backgroundImagePath = librarian.CurrentProfile.BackgroundImagePath;
+            try
+            {
+                SetBackgroundImage(backgroundImagePath, updateProfile: false);
+            }
+            catch
+            {
+                backgroundImagePath = BuiltInBackgrounds[0];
+                SetBackgroundImage(backgroundImagePath, updateProfile: false);
+                librarian.CurrentProfile.BackgroundImagePath = backgroundImagePath;
+            }
             optionsVisible = plumber.LastOptionsHint;
 
             transparentBrush = CreateFrozenBrush(
@@ -364,6 +397,30 @@ namespace navigationshurely
                 _diagnostics.Record(nameof(MainWindow), "PROFILE", "Active profile changed.",
                     kingState.DiagnosticsSnapshot());
                 layoutEditor.RefreshSelection();
+                Profile activeProfile = librarian.CurrentProfile;
+                bool profileChanged = !ReferenceEquals(_renderedProfile, activeProfile);
+                customDesignRenderer.Refresh(activeProfile);
+                _renderedProfile = activeProfile;
+
+                if (profileChanged)
+                {
+                    string nextBackground = activeProfile.BackgroundImagePath;
+                    bool isBuiltin = BuiltInBackgrounds.Contains(nextBackground, StringComparer.OrdinalIgnoreCase);
+                    bool isProfileImage = activeProfile.Designs.Any(design =>
+                        design.Kind == DesignKind.Image &&
+                        string.Equals(design.ImagePath, nextBackground, StringComparison.OrdinalIgnoreCase));
+                    if (string.IsNullOrWhiteSpace(nextBackground) || !File.Exists(nextBackground) ||
+                        (!isBuiltin && !isProfileImage))
+                        nextBackground = BuiltInBackgrounds[0];
+                    SetBackgroundImage(nextBackground);
+                }
+                else if (System.IO.Path.IsPathRooted(backgroundImagePath) &&
+                         !activeProfile.Designs.Any(design =>
+                             design.Kind == DesignKind.Image &&
+                             string.Equals(design.ImagePath, backgroundImagePath, StringComparison.OrdinalIgnoreCase)))
+                {
+                    SetBackgroundImage(BuiltInBackgrounds[0]);
+                }
                 lastMeasuredVerseWidth = -1;
                 lastMeasuredVerseHeight = -1;
                 AdjustVerseFontSize(force: true);
@@ -535,6 +592,12 @@ namespace navigationshurely
                 e.Handled = true;
                 return;
             }
+
+            // Let custom TextBox, Slider, Button and CheckBox controls receive
+            // their own keyboard interaction instead of treating those keys
+            // as Bible-navigation input.
+            if (customDesignRenderer.IsWithinCustomDesign(Keyboard.FocusedElement as DependencyObject))
+                return;
 
             // Global verse zoom shortcuts are intercepted before the parser.
             // They therefore work in every mode, including partial aliases,
@@ -953,6 +1016,7 @@ namespace navigationshurely
                     _diagnostics.Record(nameof(MainWindow), "NAVIGATION COMMAND",
                         $"Mode={command.Mode}; Direction={command.Direction}; Quantity={command.Quantity}; SearchText=\"{command.SearchText}\"");
                     navigator.ProcessCommand(command);
+                    ApplyNavigationAnimations(command.Mode);
 
                     InterfaceUpdate(commandWasProcessedByNavigator: true);
 
@@ -986,7 +1050,12 @@ namespace navigationshurely
             }
 
             // An unsuccessful first-time unlock remains an ordinary search.
-            navigator.ProcessCommand(inputHandler.GetCommand());
+            Command? attemptedCommand = inputHandler.GetCommand();
+            if (attemptedCommand != null)
+            {
+                navigator.ProcessCommand(attemptedCommand);
+                ApplyNavigationAnimations(attemptedCommand.Mode);
+            }
         }
 
         private void GuidedModeBox_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -1156,6 +1225,8 @@ namespace navigationshurely
             adminWindow.FreeMoveRequested += AdminWindow_FreeMoveRequested;
             adminWindow.FreeMoveTerminalHidden += AdminWindow_FreeMoveTerminalHidden;
             adminWindow.TestModeRequested += AdminWindow_TestModeRequested;
+            adminWindow.ImagePasteRequested += PasteImageFromClipboard;
+            adminWindow.SetBackgroundRequested += path => SetBackgroundImage(path);
             adminWindow.Closed += AdminWindow_Closed;
 
             // The terminal is modeless so the owner remains available during
@@ -2440,6 +2511,7 @@ namespace navigationshurely
             if (item is Verse clickedVerse)
             {
                 navigator.SetCurrentVerse(clickedVerse);
+                ApplyNavigationAnimations(State.V);
                 UpdateVerseDisplay();
             }
 
@@ -2456,6 +2528,7 @@ namespace navigationshurely
                     Quantity = clickedBookAlias.BookId,
                     Direction = Direct.Absolute
                 });
+                ApplyNavigationAnimations(State.B);
 
                 // Update the displayed verse.
                 UpdateVerseDisplay();
@@ -2480,6 +2553,7 @@ namespace navigationshurely
 
                 if (!successful)
                     return;
+                ApplyNavigationAnimations(State.B);
 
                 // Clear the unfinished alias command.
                 inputHandler.AliasSuggestionSelected();
@@ -2519,6 +2593,7 @@ namespace navigationshurely
                 Quantity = 300,
                 Direction = Direct.Absolute
             });
+            ApplyNavigationAnimations(State.S);
             e.Handled = true;
         }
 
@@ -2575,12 +2650,37 @@ namespace navigationshurely
         // BACKGROUND, HELP, AND CLIPBOARD
         // =========================================================
 
+        private IReadOnlyList<string> GetBackgroundCycle()
+        {
+            IEnumerable<string> imported = librarian.CurrentProfile.Designs
+                .Where(design => design.Kind == DesignKind.Image &&
+                                 design.IncludeInBackgroundCycle &&
+                                 !string.IsNullOrWhiteSpace(design.ImagePath) &&
+                                 File.Exists(design.ImagePath))
+                .OrderBy(design => design.ZIndex)
+                .Select(design => design.ImagePath);
+
+            return BuiltInBackgrounds.Concat(imported)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
         private void ChangeBackgroundImage(Direct direction)
         {
-            int index = Array.IndexOf(Backgrounds, backgroundImagePath);
+            IReadOnlyList<string> backgrounds = GetBackgroundCycle();
+            if (backgrounds.Count == 0)
+                return;
 
-            if (index < 0)
-                index = 0;
+            int index = -1;
+            for (int i = 0; i < backgrounds.Count; i++)
+            {
+                if (string.Equals(backgrounds[i], backgroundImagePath,
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    index = i;
+                    break;
+                }
+            }
 
             int step = direction switch
             {
@@ -2589,11 +2689,187 @@ namespace navigationshurely
                 _ => 0
             };
 
-            index = (index + step + Backgrounds.Length) % Backgrounds.Length;
-            backgroundImagePath = Backgrounds[index];
+            if (index < 0)
+                index = step > 0 ? -1 : step < 0 ? 0 : 0;
 
-            BackgroundBrush.ImageSource = new BitmapImage(
-                new Uri(backgroundImagePath, UriKind.Relative));
+            index = (index + step + backgrounds.Count) % backgrounds.Count;
+            SetBackgroundImage(backgrounds[index]);
+        }
+
+        private void SetBackgroundImage(string imagePath, bool updateProfile = true)
+        {
+            if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
+                throw new FileNotFoundException("The selected background image could not be found.", imagePath);
+
+            // Always create an absolute URI. This works for imported images
+            // and for built-in relative paths under the application's working directory.
+            global::System.Uri imageUri = new global::System.Uri(
+                System.IO.Path.GetFullPath(imagePath));
+
+            BitmapImage source = new();
+            source.BeginInit();
+            source.CacheOption = BitmapCacheOption.OnLoad;
+            source.UriSource = imageUri;
+            source.EndInit();
+            source.Freeze();
+
+            backgroundImagePath = imagePath;
+            BackgroundBrush.ImageSource = source;
+            plumber.LastImageFilePath = imagePath;
+            if (updateProfile)
+                librarian.CurrentProfile.BackgroundImagePath = imagePath;
+        }
+
+        private string? PasteImageFromClipboard(string designName)
+        {
+            if (Clipboard.ContainsImage())
+            {
+                BitmapSource? bitmap = Clipboard.GetImage();
+                if (bitmap != null)
+                    return DesignAssetStore.SaveBitmapSource(bitmap, designName);
+            }
+
+            if (Clipboard.ContainsFileDropList())
+            {
+                System.Collections.Specialized.StringCollection files = Clipboard.GetFileDropList();
+                string? imageFile = files.Cast<string>().FirstOrDefault(DesignAssetStore.IsImageFile);
+                if (!string.IsNullOrWhiteSpace(imageFile))
+                    return DesignAssetStore.ImportFile(imageFile, designName);
+            }
+
+            if (Clipboard.ContainsText())
+            {
+                string candidate = Clipboard.GetText().Trim().Trim('"');
+                if (File.Exists(candidate) && DesignAssetStore.IsImageFile(candidate))
+                    return DesignAssetStore.ImportFile(candidate, designName);
+            }
+
+            return null;
+        }
+
+        private void ApplyNavigationAnimations(State mode)
+        {
+            string trigger = mode.ToString();
+            foreach (AnimationRule rule in librarian.CurrentProfile.AnimationRules)
+            {
+                if (!rule.Trigger.Equals("all", StringComparison.OrdinalIgnoreCase) &&
+                    !rule.Trigger.Equals(trigger, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                IEnumerable<UIElement> targets = rule.Target.Equals("all", StringComparison.OrdinalIgnoreCase)
+                    ? GetAllAnimationTargets()
+                    : new[] { FindAnimationTarget(rule.Target) }.Where(element => element != null).Cast<UIElement>();
+
+                foreach (UIElement target in targets)
+                    AnimateElement(target, rule.Effect, rule.DurationMs);
+            }
+        }
+
+        private IEnumerable<UIElement> GetAllAnimationTargets()
+        {
+            UIElement[] builtIn =
+            {
+                titleBox, translationBox, verseContainer, frequencyBox, aliasBox,
+                modeBox, rightListViewport, bottomListViewport, guidedHudRegion,
+                searchBorder, bufferBox
+            };
+
+            return builtIn.Concat(customDesignRenderer.RenderedElements)
+                .Distinct();
+        }
+
+        private UIElement? FindAnimationTarget(string target)
+        {
+            string key = target.Replace("_", string.Empty).Replace("-", string.Empty);
+            UIElement? builtIn = key.ToLowerInvariant() switch
+            {
+                "titlebox" => titleBox,
+                "translationbox" => translationBox,
+                "versebox" => verseContainer,
+                "frequencybox" => frequencyBox,
+                "aliasbox" => aliasBox,
+                "modebox" => modeBox,
+                "rightlist" => rightListViewport,
+                "bottomlist" => bottomListViewport,
+                "guidedhud" => guidedHudRegion,
+                "guidedsearchbox" => searchBorder,
+                "bufferbox" => bufferBox,
+                _ => null
+            };
+
+            return builtIn ?? customDesignRenderer.Find(target);
+        }
+
+        private static void AnimateElement(UIElement element, string effect, int durationMs)
+        {
+            Duration duration = new(TimeSpan.FromMilliseconds(durationMs));
+            IEasingFunction easing = new CubicEase { EasingMode = EasingMode.EaseOut };
+            double baseOpacity = element.Opacity;
+
+            switch (effect.ToLowerInvariant())
+            {
+                case "fade":
+                    element.BeginAnimation(UIElement.OpacityProperty, null);
+                    element.BeginAnimation(UIElement.OpacityProperty,
+                        new DoubleAnimation(baseOpacity * 0.15, baseOpacity, duration)
+                        { EasingFunction = easing, FillBehavior = FillBehavior.Stop });
+                    break;
+
+                case "pulse":
+                    element.BeginAnimation(UIElement.OpacityProperty, null);
+                    element.BeginAnimation(UIElement.OpacityProperty,
+                        new DoubleAnimation(baseOpacity, baseOpacity * 0.45,
+                            new Duration(TimeSpan.FromMilliseconds(durationMs / 2.0)))
+                        { AutoReverse = true, EasingFunction = easing, FillBehavior = FillBehavior.Stop });
+                    break;
+
+                case "zoom":
+                    ScaleTransform scale = new(1, 1);
+                    element.RenderTransformOrigin = new Point(0.5, 0.5);
+                    element.RenderTransform = scale;
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty,
+                        new DoubleAnimation(0.82, 1, duration) { EasingFunction = easing, FillBehavior = FillBehavior.Stop });
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty,
+                        new DoubleAnimation(0.82, 1, duration) { EasingFunction = easing, FillBehavior = FillBehavior.Stop });
+                    break;
+
+                case "slide-left":
+                case "slide-right":
+                    TranslateTransform translate = new();
+                    element.RenderTransform = translate;
+                    double start = effect.Equals("slide-left", StringComparison.OrdinalIgnoreCase) ? 32 : -32;
+                    translate.BeginAnimation(TranslateTransform.XProperty,
+                        new DoubleAnimation(start, 0, duration)
+                        { EasingFunction = easing, FillBehavior = FillBehavior.Stop });
+                    break;
+
+                case "bounce":
+                    TranslateTransform bounce = new();
+                    element.RenderTransform = bounce;
+                    element.RenderTransformOrigin = new Point(0.5, 0.5);
+                    bounce.BeginAnimation(TranslateTransform.YProperty,
+                        new DoubleAnimation(0, 22,
+                            new Duration(TimeSpan.FromMilliseconds(durationMs / 2.0)))
+                        {
+                            AutoReverse = true,
+                            EasingFunction = new BounceEase
+                            {
+                                Bounces = 3,
+                                Bounciness = 2,
+                                EasingMode = EasingMode.EaseOut
+                            },
+                            FillBehavior = FillBehavior.Stop
+                        });
+                    break;
+
+                case "rotate":
+                    RotateTransform rotate = new();
+                    element.RenderTransformOrigin = new Point(0.5, 0.5);
+                    element.RenderTransform = rotate;
+                    rotate.BeginAnimation(RotateTransform.AngleProperty,
+                        new DoubleAnimation(0, 360, duration) { EasingFunction = easing, FillBehavior = FillBehavior.Stop });
+                    break;
+            }
         }
 
         private void OpenHelpWindow()

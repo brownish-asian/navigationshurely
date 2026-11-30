@@ -185,6 +185,7 @@ namespace navigationshurely.terminal
                 case Profile profile:
                     entry.Kind = "profile";
                     entry.Name = profile.Name;
+                    entry.ProfileBackgroundImagePath = profile.BackgroundImagePath;
                     foreach (Data child in profile.Children)
                         entry.Children.Add(CreateSnapshot(child));
                     break;
@@ -194,6 +195,24 @@ namespace navigationshurely.terminal
                     entry.Name = directory.Name;
                     foreach (Data child in directory.Children)
                         entry.Children.Add(CreateSnapshot(child));
+                    break;
+
+                case DesignElement design:
+                    entry.Kind = "design";
+                    entry.Name = design.Name;
+                    entry.Design = design.ToSnapshot();
+                    break;
+
+                case AnimationRule animation:
+                    entry.Kind = "animation";
+                    entry.Name = animation.Name;
+                    entry.Animation = new AnimationRuleSnapshot
+                    {
+                        Target = animation.Target,
+                        Trigger = animation.Trigger,
+                        Effect = animation.Effect,
+                        DurationMs = animation.DurationMs
+                    };
                     break;
 
                 case Config config:
@@ -232,10 +251,27 @@ namespace navigationshurely.terminal
                         ? new Profile(entry.Name, false)
                         : new StorageFacility(entry.Name);
 
+                    if (directory is Profile restoredProfile)
+                        restoredProfile.BackgroundImagePath = entry.ProfileBackgroundImagePath ?? string.Empty;
+
                     foreach (FileSystemEntrySnapshot child in entry.Children ?? new())
                         directory.AddData(RestoreEntry(child));
 
                     return directory;
+
+                case "design":
+                    if (entry.Design == null)
+                        throw new InvalidOperationException($"Design '{entry.Name}' has no saved properties.");
+                    return DesignElement.FromSnapshot(entry.Name, entry.Design);
+
+                case "animation":
+                    if (entry.Animation == null)
+                        throw new InvalidOperationException($"Animation rule '{entry.Name}' has no saved properties.");
+                    return new AnimationRule(
+                        entry.Animation.Target,
+                        entry.Animation.Trigger,
+                        entry.Animation.Effect,
+                        entry.Animation.DurationMs);
 
                 case "config":
                     if (!Enum.TryParse(entry.ConfigIdentifier, true, out Controls identifier) ||
@@ -941,9 +977,22 @@ namespace navigationshurely.terminal
                 case TextFile file:
                     return new TextFile(newName, file.Content);
 
+                case DesignElement design:
+                    return design.Clone(newName);
+
+                case AnimationRule animation:
+                    return new AnimationRule(
+                        animation.Target,
+                        animation.Trigger,
+                        animation.Effect,
+                        animation.DurationMs);
+
                 case Profile profile:
                     {
-                        var copy = new Profile(newName, false);
+                        var copy = new Profile(newName, false)
+                        {
+                            BackgroundImagePath = profile.BackgroundImagePath
+                        };
 
                         foreach (Data child in profile.Children)
                             copy.AddData(CloneData(child, GetStorageKey(child)));

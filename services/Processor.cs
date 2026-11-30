@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Globalization;
+using System.IO;
 using System.Text.RegularExpressions;
 
 namespace navigationshurely.services
@@ -40,6 +41,8 @@ namespace navigationshurely.services
         public event Action<string, string>? VimRequested;
         public event Action? FreeMoveRequested;
         public event Action? TestModeRequested;
+        public event Func<string, string?>? ImagePasteRequested;
+        public event Action<string>? SetBackgroundRequested;
 
         private bool exitRequested;
 
@@ -191,7 +194,7 @@ namespace navigationshurely.services
                     return "Invalid command syntax.";
             }
 
-            string command = tokens[0].Value;
+            string command = tokens[0].Value.ToLowerInvariant();
             _diagnostics?.Record(nameof(Processor), "EXECUTE", $"Command={command}", DescribeTokens(tokens));
 
             List<string> args = tokens
@@ -272,6 +275,12 @@ namespace navigationshurely.services
 
                 case "shift":
                     return ExecutePosition(args, relative: true);
+
+                case "design":
+                    return ExecuteDesign(args);
+
+                case "animate":
+                    return ExecuteAnimate(args);
 
 
                 // ------------------------------------------------
@@ -411,6 +420,383 @@ namespace navigationshurely.services
         // ----------------------------------------------------
         // LS
         // ----------------------------------------------------
+
+        // ----------------------------------------------------
+        // CUSTOM DESIGNS / IMAGES
+        // ----------------------------------------------------
+
+        private string ExecuteDesign(List<string> args)
+        {
+            if (args.Count == 0)
+                return DesignUsage();
+
+            string action = args[0].ToLowerInvariant();
+            Profile profile = _librarian.CurrentProfile;
+
+            switch (action)
+            {
+                case "list":
+                    if (args.Count != 1) return "Usage: design list";
+                    return profile.Designs.Count == 0
+                        ? "No custom designs in this profile."
+                        : string.Join(Environment.NewLine, profile.Designs
+                            .OrderBy(item => item.ZIndex)
+                            .Select(item =>
+                                $"{item.Name}  {item.Kind}  ({item.Left:0.##},{item.Top:0.##})  " +
+                                $"{item.Width:0.##}x{item.Height:0.##}  z={item.ZIndex}"));
+
+                case "add":
+                    if (args.Count != 3 && args.Count != 4)
+                        return "Usage: design add <name> <type> [text]";
+                    if (!TryParseDesignKind(args[2], out DesignKind kind))
+                        return $"design: unsupported type '{args[2]}'. Use: {DesignKindsText()}";
+                    if (profile.FindDesign(args[1]) != null)
+                        return $"design: '{args[1]}' already exists.";
+                    DesignElement created = new(args[1], kind);
+                    if (args.Count == 4) created.Text = args[3];
+                    string addResult = profile.AddDesign(created);
+                    return string.IsNullOrEmpty(addResult)
+                        ? $"design: created {kind} '{created.Name}'."
+                        : addResult;
+
+                case "duplicate":
+                    if (args.Count != 3)
+                        return "Usage: design duplicate <existing-name> <new-name>";
+                    DesignElement? original = profile.FindDesign(args[1]);
+                    if (original == null)
+                        return $"design: '{args[1]}' does not exist.";
+                    DesignElement duplicate = original.Clone(args[2]);
+                    string duplicateResult = profile.AddDesign(duplicate);
+                    return string.IsNullOrEmpty(duplicateResult)
+                        ? $"design: duplicated '{original.Name}' as '{duplicate.Name}'."
+                        : duplicateResult;
+
+                case "remove":
+                    if (args.Count != 2)
+                        return "Usage: design remove <name>";
+                    if (!profile.RemoveDesign(args[1], out DesignElement? removed))
+                        return $"design: '{args[1]}' does not exist.";
+                    if (removed!.Kind == DesignKind.Image)
+                        DesignAssetStore.DeleteIfUnused(removed.ImagePath,
+                            _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                    return $"design: removed '{removed.Name}'.";
+
+                case "set":
+                    if (args.Count != 4)
+                        return "Usage: design set <name> <property> <value>";
+                    DesignElement? element = profile.FindDesign(args[1]);
+                    if (element == null)
+                        return $"design: '{args[1]}' does not exist.";
+                    try
+                    {
+                        SetDesignProperty(element, args[2], args[3]);
+                        return $"design: {element.Name}.{args[2]} updated.";
+                    }
+                    catch (Exception ex) when (ex is ArgumentException || ex is FormatException ||
+                                               ex is InvalidOperationException || ex is OverflowException)
+                    {
+                        return $"design: {ex.Message}";
+                    }
+
+                case "image":
+                    return ExecuteDesignImage(args.Skip(1).ToList());
+
+                default:
+                    return DesignUsage();
+            }
+        }
+
+        private string ExecuteDesignImage(List<string> args)
+        {
+            if (args.Count == 0)
+                return "Usage: design image import|paste|cycle|background|remove ...";
+
+            string action = args[0].ToLowerInvariant();
+            Profile profile = _librarian.CurrentProfile;
+
+            switch (action)
+            {
+                case "import":
+                case "add":
+                    if (args.Count != 3)
+                        return "Usage: design image import <name> <image-file-path>";
+                    string? nameError = ValidateImageDesignName(profile, args[1]);
+                    if (nameError != null) return nameError;
+                    string? importedPath = null;
+                    try
+                    {
+                        importedPath = DesignAssetStore.ImportFile(args[2], args[1]);
+                        string result = SetImageDesign(profile, args[1], importedPath);
+                        if (!profile.Designs.Any(item => string.Equals(item.ImagePath, importedPath, StringComparison.OrdinalIgnoreCase)))
+                            DesignAssetStore.DeleteIfUnused(importedPath,
+                                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                        return result;
+                    }
+                    catch (Exception ex) when (ex is ArgumentException || ex is IOException ||
+                                               ex is NotSupportedException || ex is UnauthorizedAccessException ||
+                                               ex is FormatException)
+                    {
+                        if (importedPath != null)
+                            DesignAssetStore.DeleteIfUnused(importedPath,
+                                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                        return $"design image: {ex.Message}";
+                    }
+
+                case "paste":
+                    if (args.Count != 2)
+                        return "Usage: design image paste <name>";
+                    string? pasteNameError = ValidateImageDesignName(profile, args[1]);
+                    if (pasteNameError != null) return pasteNameError;
+                    string? pastedPath = null;
+                    try
+                    {
+                        pastedPath = ImagePasteRequested?.Invoke(args[1]);
+                        if (string.IsNullOrWhiteSpace(pastedPath))
+                            return "design image: clipboard does not contain an image or image file.";
+                        string result = SetImageDesign(profile, args[1], pastedPath);
+                        if (!profile.Designs.Any(item => string.Equals(item.ImagePath, pastedPath, StringComparison.OrdinalIgnoreCase)))
+                            DesignAssetStore.DeleteIfUnused(pastedPath,
+                                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                        return result;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!string.IsNullOrWhiteSpace(pastedPath))
+                            DesignAssetStore.DeleteIfUnused(pastedPath,
+                                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                        return $"design image: paste failed: {ex.Message}";
+                    }
+
+                case "cycle":
+                    if (args.Count != 3 || !TryParseBoolean(args[2], out bool include))
+                        return "Usage: design image cycle <name> <on|off>";
+                    DesignElement? cycleImage = profile.FindDesign(args[1]);
+                    if (cycleImage == null || cycleImage.Kind != DesignKind.Image)
+                        return $"design image: '{args[1]}' is not an imported image design.";
+                    cycleImage.IncludeInBackgroundCycle = include;
+                    return $"design image: '{cycleImage.Name}' background-cycle inclusion {(include ? "enabled" : "disabled")}.";
+
+                case "background":
+                    if (args.Count != 2)
+                        return "Usage: design image background <name>";
+                    DesignElement? background = profile.FindDesign(args[1]);
+                    if (background == null || background.Kind != DesignKind.Image ||
+                        string.IsNullOrWhiteSpace(background.ImagePath) || !File.Exists(background.ImagePath))
+                        return $"design image: '{args[1]}' is not a usable imported image.";
+                    if (SetBackgroundRequested == null)
+                        return "design image: background selection is unavailable.";
+                    try
+                    {
+                        SetBackgroundRequested.Invoke(background.ImagePath);
+                        return $"design image: '{background.Name}' is now the application background.";
+                    }
+                    catch (Exception ex)
+                    {
+                        return $"design image: could not set the background: {ex.Message}";
+                    }
+
+                case "remove":
+                    if (args.Count != 2)
+                        return "Usage: design image remove <name>";
+                    DesignElement? imageToRemove = profile.FindDesign(args[1]);
+                    if (imageToRemove == null || imageToRemove.Kind != DesignKind.Image)
+                        return $"design image: '{args[1]}' is not an image design.";
+                    profile.RemoveDesign(args[1], out DesignElement? removed);
+                    DesignAssetStore.DeleteIfUnused(removed!.ImagePath,
+                        _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                    return $"design image: removed '{removed.Name}'.";
+
+                default:
+                    return "Usage: design image import|paste|cycle|background|remove ...";
+            }
+        }
+
+        private static string? ValidateImageDesignName(Profile profile, string name)
+        {
+            DesignElement? existingDesign = profile.FindDesign(name);
+            if (existingDesign != null)
+                return existingDesign.Kind == DesignKind.Image
+                    ? null
+                    : $"design image: '{name}' already exists and is not an image.";
+
+            bool occupied = profile.Children.Any(item =>
+                string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(item.Title, name, StringComparison.OrdinalIgnoreCase));
+            return occupied ? $"design image: '{name}' is already used by another profile item." : null;
+        }
+
+        private string SetImageDesign(Profile profile, string name, string path)
+        {
+            DesignElement? existing = profile.FindDesign(name);
+            if (existing != null && existing.Kind != DesignKind.Image)
+                return $"design image: '{name}' already exists and is not an image.";
+
+            if (existing == null)
+            {
+                existing = new DesignElement(name, DesignKind.Image);
+                existing.ImagePath = path;
+                string result = profile.AddDesign(existing);
+                return string.IsNullOrEmpty(result)
+                    ? $"design image: imported '{name}'. Use 'design set' to position and style it."
+                    : result;
+            }
+
+            string oldPath = existing.ImagePath;
+            bool wasSelectedBackground = string.Equals(
+                profile.BackgroundImagePath,
+                oldPath,
+                StringComparison.OrdinalIgnoreCase);
+
+            existing.ImagePath = path;
+            if (wasSelectedBackground)
+                SetBackgroundRequested?.Invoke(path);
+
+            DesignAssetStore.DeleteIfUnused(oldPath,
+                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+            return $"design image: updated '{name}'.";
+        }
+
+        private static void SetDesignProperty(DesignElement element, string property, string value)
+        {
+            switch (property.ToLowerInvariant())
+            {
+                case "x": case "left": element.Left = ParseFiniteDouble(value, property); break;
+                case "y": case "top": element.Top = ParseFiniteDouble(value, property); break;
+                case "width": element.Width = ParseFiniteDouble(value, property); break;
+                case "height": element.Height = ParseFiniteDouble(value, property); break;
+                case "z": case "zindex": element.ZIndex = ParseInteger(value, property); break;
+                case "text": element.Text = value; break;
+                case "foreground": case "fg": element.Foreground = value; break;
+                case "background": case "fill": element.Background = value; break;
+                case "border": case "stroke": element.Border = value; break;
+                case "borderthickness": case "stroke-width": element.BorderThickness = ParseFiniteDouble(value, property); break;
+                case "corner": case "cornerradius": element.CornerRadius = ParseFiniteDouble(value, property); break;
+                case "fontsize": element.FontSize = ParseFiniteDouble(value, property); break;
+                case "opacity": element.Opacity = ParseFiniteDouble(value, property); break;
+                case "shadowcolor": element.ShadowColor = value; break;
+                case "shadowblur": element.ShadowBlur = ParseFiniteDouble(value, property); break;
+                case "shadowdepth": element.ShadowDepth = ParseFiniteDouble(value, property); break;
+                case "value": element.Value = ParseFiniteDouble(value, property); break;
+                case "cycle":
+                    if (!TryParseBoolean(value, out bool cycle)) throw new FormatException("Use 'on' or 'off' for cycle.");
+                    element.IncludeInBackgroundCycle = cycle;
+                    break;
+                default:
+                    throw new ArgumentException(
+                        "Properties: x, y, width, height, zindex, text, foreground, background, border, " +
+                        "borderthickness, corner, fontsize, opacity, shadowcolor, shadowblur, shadowdepth, value, cycle.");
+            }
+        }
+
+        private static bool TryParseDesignKind(string value, out DesignKind kind)
+        {
+            string normalized = value.Replace("-", string.Empty).Replace("_", string.Empty);
+            if (normalized.Equals("textblock", StringComparison.OrdinalIgnoreCase)) normalized = "Text";
+            if (normalized.Equals("scroll", StringComparison.OrdinalIgnoreCase) ||
+                normalized.Equals("scrollviewer", StringComparison.OrdinalIgnoreCase)) normalized = "ScrollView";
+            if (normalized.Equals("ellipse", StringComparison.OrdinalIgnoreCase)) normalized = "Circle";
+            if (normalized.Equals("imageview", StringComparison.OrdinalIgnoreCase)) normalized = "Image";
+            if (normalized.Equals("tri", StringComparison.OrdinalIgnoreCase)) normalized = "Triangle";
+            if (normalized.Equals("dropdown", StringComparison.OrdinalIgnoreCase)) normalized = "ComboBox";
+            if (normalized.Equals("list", StringComparison.OrdinalIgnoreCase)) normalized = "ListBox";
+            return Enum.TryParse(normalized, true, out kind) && Enum.IsDefined(typeof(DesignKind), kind);
+        }
+
+        private static string DesignKindsText() =>
+            "rectangle, circle/ellipse, triangle, diamond, line, text/textblock, border, scrollview, image, button, textbox, checkbox, radiobutton, label, listbox, combobox, groupbox, progressbar, slider, panel";
+
+        private static string DesignUsage() =>
+            "Usage: design list | add <name> <type> [text] | duplicate <name> <new-name> | " +
+            "remove <name> | set <name> <property> <value> | image <operation>";
+
+        // ----------------------------------------------------
+        // NAVIGATION ANIMATION RULES
+        // ----------------------------------------------------
+
+        private string ExecuteAnimate(List<string> args)
+        {
+            Profile profile = _librarian.CurrentProfile;
+            if (args.Count == 0 || args[0].Equals("list", StringComparison.OrdinalIgnoreCase))
+            {
+                if (args.Count > 1) return "Usage: animate list";
+                return profile.AnimationRules.Count == 0
+                    ? "No navigation animations configured."
+                    : string.Join(Environment.NewLine, profile.AnimationRules.Select(rule =>
+                        $"{rule.Target} on {rule.Trigger} -> {rule.Effect} ({rule.DurationMs}ms)"));
+            }
+
+            string action = args[0].ToLowerInvariant();
+            if (action == "remove" || action == "clear")
+            {
+                if (args.Count is not (2 or 3))
+                    return "Usage: animate remove <target> [trigger]";
+                bool removed = profile.RemoveAnimationRule(args[1], args.Count == 3 ? args[2] : null);
+                return removed ? "animate: rule(s) removed." : "animate: no matching rule was found.";
+            }
+
+            if (action != "add" || args.Count is not (4 or 5))
+                return "Usage: animate add <target|all> <trigger|all> <fade|pulse|zoom|slide-left|slide-right|bounce|rotate> [duration-ms]";
+
+            string target = args[1];
+            string trigger = args[2].ToLowerInvariant();
+            string effect = args[3].ToLowerInvariant();
+
+            bool validTarget = target.Equals("all", StringComparison.OrdinalIgnoreCase) ||
+                               profile.FindDesign(target) != null || IsBuiltInAnimationTarget(target);
+            if (!validTarget)
+                return $"animate: target '{target}' is not a built-in control or named custom design.";
+
+            bool validTrigger = trigger == "all" ||
+                Enum.GetNames(typeof(State)).Any(name => name.Equals(trigger, StringComparison.OrdinalIgnoreCase));
+            if (!validTrigger)
+                return "animate: trigger must be all, b, c, v, s, query, filter or choice.";
+
+            if (effect is not ("fade" or "pulse" or "zoom" or "slide-left" or "slide-right" or "bounce" or "rotate"))
+                return "animate: effects are fade, pulse, zoom, slide-left, slide-right, bounce and rotate.";
+
+            int duration = 350;
+            if (args.Count == 5 && (!int.TryParse(args[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out duration) || duration < 50 || duration > 10000))
+                return "animate: duration must be an integer from 50 to 10000 milliseconds.";
+
+            profile.SetAnimationRule(new AnimationRule(target, trigger, effect, duration));
+            return $"animate: {target} will {effect} after {trigger} navigation commands ({duration}ms).";
+        }
+
+        private static bool IsBuiltInAnimationTarget(string value)
+        {
+            string[] names =
+            {
+                "titlebox", "translationbox", "versebox", "frequencybox", "aliasbox",
+                "modebox", "rightlist", "bottomlist", "guidedhud", "guidedsearchbox", "bufferbox"
+            };
+            return names.Contains(value, StringComparer.OrdinalIgnoreCase);
+        }
+
+        private static int ParseInteger(string value, string property)
+        {
+            if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result))
+                throw new FormatException($"'{value}' is not a valid integer for {property}.");
+            return result;
+        }
+
+        private static double ParseFiniteDouble(string value, string property)
+        {
+            if (!TryParseFiniteDouble(value, out double result))
+                throw new FormatException($"'{value}' is not a valid finite number for {property}.");
+            return result;
+        }
+
+        private static bool TryParseBoolean(string value, out bool result)
+        {
+            if (value.Equals("on", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("true", StringComparison.OrdinalIgnoreCase) || value == "1")
+            { result = true; return true; }
+            if (value.Equals("off", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("false", StringComparison.OrdinalIgnoreCase) || value == "0")
+            { result = false; return true; }
+            result = false;
+            return false;
+        }
 
         // ----------------------------------------------------
         // CONTROL POSITIONING
@@ -1297,6 +1683,18 @@ namespace navigationshurely.services
 "  colour control [colour options] Change profile-backed colours\n" +
 "  pstn control [--x L] [--y T] Set absolute position\n" +
 "  shift control [--dx X] [--dy Y] Move relative to current position\n\n" +
+                "Custom designs and images:\n" +
+"  design list                                      List custom visuals\n" +
+"  design add name type [text]                    Create a visual\n" +
+"  design duplicate name new-name                Duplicate a visual\n" +
+"  design set name property value                Style or position a visual\n" +
+"  design remove name                             Remove a visual\n" +
+"  design image import name path                  Import an image file\n" +
+"  design image paste name                        Paste an image from clipboard\n" +
+"  design image cycle name on|off                 Include image in background cycle\n" +
+"  design image background name                   Use image as app background\n" +
+"  animate add target trigger effect [duration]   Animate after navigation\n" +
+"  animate list | remove target [trigger]         Manage animation rules\n\n" +
 
                 "Elevated layout editing:\n" +
 "  freemove            Enter interactive layout editing\n\n" +
@@ -1378,6 +1776,22 @@ namespace navigationshurely.services
                     "Moves a control relative to its current position in the active profile.\n" +
                     "Positive dx moves right. Positive dy moves down.\n" +
                     "At least one shift value is required. Unspecified axes remain unchanged.",
+
+                "design" =>
+                    "design list | add <name> <type> [text] | duplicate <name> <new-name> | remove <name>\n" +
+                    "design set <name> <property> <value>\n" +
+                    "Types: rectangle, circle, triangle, diamond, line, text, border, scrollview, image, button, textbox, checkbox, radiobutton, label, listbox, combobox, groupbox, progressbar, slider and panel.\n" +
+                    "ListBox and ComboBox items are separated by | characters or new lines.\n" +
+                    "Properties include x, y, width, height, zindex, text, foreground, background, border, fontsize, opacity, corner, shadowcolor, shadowblur and shadowdepth.\n" +
+                    "Colour values accept WPF names, hexadecimal colours, accent, theme-foreground, theme-background and theme-border; palette tokens track the active profile's Guided HUD colours.\n" +
+                    "design image import <name> <path> copies the file into app storage; design image paste <name> reads an image or image file from the clipboard.\n" +
+                    "Use design image cycle <name> on|off to include it in the x background cycle, or design image background <name> to select it immediately.",
+
+                "animate" =>
+                    "animate add <target|all> <trigger|all> <effect> [duration-ms]\n" +
+                    "Triggers: b, c, v, s, query, filter, choice or all. Targets can be built-in controls, custom design names, or all.\n" +
+                    "Effects: fade, pulse, zoom, slide-left, slide-right, bounce, rotate. Duration: 50-10000ms.\n" +
+                    "animate list displays rules; animate remove <target> [trigger] removes rules.",
 
                 "freemove" =>
                     "freemove\n" +

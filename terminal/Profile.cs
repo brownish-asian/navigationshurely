@@ -1,14 +1,30 @@
-﻿using navigationshurely.models;
-using System;
+﻿using System;
 using System.ComponentModel;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using navigationshurely.models;
 
 namespace navigationshurely.terminal
 {
     public class Profile : StorageFacility, INotifyPropertyChanged
     {
         public event PropertyChangedEventHandler? PropertyChanged;
+
+        private readonly HashSet<DesignElement> _observedDesigns = new();
+        private string _backgroundImagePath = string.Empty;
+
+        /// <summary>The background selected for this profile, including imported images.</summary>
+        public string BackgroundImagePath
+        {
+            get => _backgroundImagePath;
+            set
+            {
+                string candidate = value?.Trim() ?? string.Empty;
+                if (string.Equals(_backgroundImagePath, candidate, StringComparison.OrdinalIgnoreCase))
+                    return;
+                _backgroundImagePath = candidate;
+            }
+        }
 
         public Profile(string name) : this(name, true)
         {
@@ -51,6 +67,93 @@ namespace navigationshurely.terminal
         public Config BufferBoxConfig => GetControlConfig(Controls.BufferBox);
         public Config TerminalConfig => GetControlConfig(Controls.Terminal);
 
+        public IReadOnlyList<DesignElement> Designs => Children.OfType<DesignElement>().ToList();
+        public IReadOnlyList<AnimationRule> AnimationRules => Children.OfType<AnimationRule>().ToList();
+
+        public DesignElement? FindDesign(string name) => Children
+            .OfType<DesignElement>()
+            .FirstOrDefault(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+
+        public override void AddData(Data item)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+
+            if (item is DesignElement incomingDesign)
+            {
+                DesignElement? nameCollision = FindDesign(incomingDesign.Name);
+                if (nameCollision != null && !ReferenceEquals(nameCollision, incomingDesign))
+                    throw new InvalidOperationException(
+                        $"A design named '{incomingDesign.Name}' already exists in this profile.");
+            }
+
+            bool alreadyContained = Children.Contains(item);
+            base.AddData(item);
+
+            if (!alreadyContained && item is DesignElement design)
+            {
+                ObserveDesign(design);
+                OnPropertyChanged(null);
+            }
+        }
+
+        public override bool RemoveData(Data item)
+        {
+            bool isDesign = item is DesignElement;
+            if (item is DesignElement designToRemove && _observedDesigns.Remove(designToRemove))
+                designToRemove.PropertyChanged -= Design_PropertyChanged;
+
+            bool removed = base.RemoveData(item);
+            if (removed && isDesign)
+                OnPropertyChanged(null);
+            return removed;
+        }
+
+        public string AddDesign(DesignElement design)
+        {
+            ArgumentNullException.ThrowIfNull(design);
+            if (FindDesign(design.Name) != null)
+                return $"design: '{design.Name}' already exists.";
+            try
+            {
+                AddData(design);
+                return string.Empty;
+            }
+            catch (Exception ex)
+            {
+                return $"design: {ex.Message}";
+            }
+        }
+
+        public bool RemoveDesign(string name, out DesignElement? removed)
+        {
+            removed = FindDesign(name);
+            return removed != null && RemoveData(removed);
+        }
+
+        public AnimationRule? FindAnimationRule(string target, string trigger) =>
+            AnimationRules.FirstOrDefault(rule =>
+                string.Equals(rule.Target, target, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(rule.Trigger, trigger, StringComparison.OrdinalIgnoreCase));
+
+        public void SetAnimationRule(AnimationRule rule)
+        {
+            ArgumentNullException.ThrowIfNull(rule);
+            AnimationRule? existing = FindAnimationRule(rule.Target, rule.Trigger);
+            if (existing != null) RemoveData(existing);
+            AddData(rule);
+            OnPropertyChanged(null);
+        }
+
+        public bool RemoveAnimationRule(string target, string? trigger = null)
+        {
+            List<AnimationRule> matches = AnimationRules.Where(rule =>
+                string.Equals(rule.Target, target, StringComparison.OrdinalIgnoreCase) &&
+                (trigger == null || string.Equals(rule.Trigger, trigger, StringComparison.OrdinalIgnoreCase))).ToList();
+            foreach (AnimationRule rule in matches) RemoveData(rule);
+            if (matches.Count > 0) OnPropertyChanged(null);
+            return matches.Count > 0;
+        }
+
         /// <summary>
         /// Restores this profile to its factory state. The Profile instance is
         /// deliberately retained so references to the active profile remain
@@ -62,9 +165,12 @@ namespace navigationshurely.terminal
             {
                 if (child is Config config)
                     config.PropertyChanged -= Config_PropertyChanged;
+                if (child is DesignElement design)
+                    design.PropertyChanged -= Design_PropertyChanged;
 
-                RemoveData(child);
+                base.RemoveData(child);
             }
+            _observedDesigns.Clear();
 
             CreateDefaultConfigurations();
 
@@ -91,6 +197,26 @@ namespace navigationshurely.terminal
                 config.PropertyChanged -= Config_PropertyChanged;
                 config.PropertyChanged += Config_PropertyChanged;
             }
+
+            foreach (DesignElement design in _observedDesigns)
+                design.PropertyChanged -= Design_PropertyChanged;
+            _observedDesigns.Clear();
+            foreach (DesignElement design in Children.OfType<DesignElement>())
+                ObserveDesign(design);
+        }
+
+        private void ObserveDesign(DesignElement design)
+        {
+            if (_observedDesigns.Add(design))
+            {
+                design.PropertyChanged -= Design_PropertyChanged;
+                design.PropertyChanged += Design_PropertyChanged;
+            }
+        }
+
+        private void Design_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            OnPropertyChanged(null);
         }
 
         private void Config_PropertyChanged(

@@ -27,7 +27,7 @@ namespace navigationshurely.terminal
             }
         }
 
-        public void AddData(Data item)
+        public virtual void AddData(Data item)
         {
             ArgumentNullException.ThrowIfNull(item);
 
@@ -65,7 +65,7 @@ namespace navigationshurely.terminal
             item.SetOwner(this);
         }
 
-        public bool RemoveData(Data item)
+        public virtual bool RemoveData(Data item)
         {
             ArgumentNullException.ThrowIfNull(item);
 
