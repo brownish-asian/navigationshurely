@@ -1626,7 +1626,7 @@ namespace navigationshurely
         {
             modeBox.Visibility = Visibility.Collapsed;
             bufferBox.Visibility = Visibility.Collapsed;
-            hintBoxOne.Visibility = Visibility.Collapsed;
+            
             hintBoxTwo.Visibility = Visibility.Collapsed;
 
             bookModeIndicator.Visibility = visibility;
@@ -1638,6 +1638,8 @@ namespace navigationshurely
             guidedVerseBox.Visibility = visibility;
             semiColonBox.Visibility = visibility;
             searchBorder.Visibility = visibility;
+            
+            hintBoxOne.Visibility = visibility;
         }
 
         private void ShowClassicLayout(Visibility visibility)

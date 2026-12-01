@@ -350,7 +350,7 @@
             <!-- Buffer box border -->
             <Border x:Name="bufferBoxBorder" Background="{Binding ActiveProfile.BufferBoxConfig.Background, Mode=OneWay}" BorderBrush="{Binding ActiveProfile.BufferBoxConfig.BorderBrush, Mode=OneWay}" CornerRadius="4" Padding="2" BorderThickness="2" Visibility="{Binding Visibility, ElementName=bufferBox}" Canvas.Left="1580" Canvas.Top="1048" Width="300">
 
-                <TextBlock x:Name="bufferBox" Text="" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Center" Foreground="{Binding ActiveProfile.BufferBoxConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" FontWeight="Bold" FontSize="20"/>
+                <TextBlock x:Name="bufferBox" Text="" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="{Binding ActiveProfile.BufferBoxConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" FontWeight="Bold" FontSize="20"/>
 
             </Border>
             <!-- Hints -->
