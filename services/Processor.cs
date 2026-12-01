@@ -478,7 +478,7 @@ namespace navigationshurely.services
                         return $"design: '{args[1]}' does not exist.";
                     if (removed!.Kind == DesignKind.Image)
                         DesignAssetStore.DeleteIfUnused(removed.ImagePath,
-                            _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                            _librarian.Children.OfType<Profile>());
                     return $"design: removed '{removed.Name}'.";
 
                 case "set":
@@ -529,7 +529,7 @@ namespace navigationshurely.services
                         string result = SetImageDesign(profile, args[1], importedPath);
                         if (!profile.Designs.Any(item => string.Equals(item.ImagePath, importedPath, StringComparison.OrdinalIgnoreCase)))
                             DesignAssetStore.DeleteIfUnused(importedPath,
-                                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                                _librarian.Children.OfType<Profile>());
                         return result;
                     }
                     catch (Exception ex) when (ex is ArgumentException || ex is IOException ||
@@ -538,7 +538,7 @@ namespace navigationshurely.services
                     {
                         if (importedPath != null)
                             DesignAssetStore.DeleteIfUnused(importedPath,
-                                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                                _librarian.Children.OfType<Profile>());
                         return $"design image: {ex.Message}";
                     }
 
@@ -556,14 +556,14 @@ namespace navigationshurely.services
                         string result = SetImageDesign(profile, args[1], pastedPath);
                         if (!profile.Designs.Any(item => string.Equals(item.ImagePath, pastedPath, StringComparison.OrdinalIgnoreCase)))
                             DesignAssetStore.DeleteIfUnused(pastedPath,
-                                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                                _librarian.Children.OfType<Profile>());
                         return result;
                     }
                     catch (Exception ex)
                     {
                         if (!string.IsNullOrWhiteSpace(pastedPath))
                             DesignAssetStore.DeleteIfUnused(pastedPath,
-                                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                                _librarian.Children.OfType<Profile>());
                         return $"design image: paste failed: {ex.Message}";
                     }
 
@@ -603,8 +603,44 @@ namespace navigationshurely.services
                         return $"design image: '{args[1]}' is not an image design.";
                     profile.RemoveDesign(args[1], out DesignElement? removed);
                     DesignAssetStore.DeleteIfUnused(removed!.ImagePath,
-                        _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                        _librarian.Children.OfType<Profile>());
                     return $"design image: removed '{removed.Name}'.";
+
+                case "background-import":
+                    if (args.Count != 2)
+                        return "Usage: design image background-import <image-file-path>";
+
+                    if (SetBackgroundRequested == null)
+                        return "design image: background selection is unavailable.";
+
+                    string? importedBackground = null;
+
+                    try
+                    {
+                        importedBackground = DesignAssetStore.ImportFile(
+                            args[1],
+                            $"{profile.Name}_background");
+
+                        SetBackgroundRequested.Invoke(importedBackground);
+
+                        // Background-only imports are referenced by the profile,
+                        // not by a DesignElement. This also removes old duplicate
+                        // copies left by previous imports when nothing else uses them.
+                        DesignAssetStore.CleanupUnusedAssets(_librarian.Children.OfType<Profile>());
+
+                        return "design image: imported and selected as profile background. No design element created.";
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!string.IsNullOrWhiteSpace(importedBackground))
+                        {
+                            DesignAssetStore.DeleteIfUnused(
+                                importedBackground,
+                                _librarian.Children.OfType<Profile>());
+                        }
+
+                        return $"design image: background import failed: {ex.Message}";
+                    }
 
                 default:
                     return "Usage: design image import|paste|cycle|background|remove ...";
@@ -652,7 +688,7 @@ namespace navigationshurely.services
                 SetBackgroundRequested?.Invoke(path);
 
             DesignAssetStore.DeleteIfUnused(oldPath,
-                _librarian.Children.OfType<Profile>().SelectMany(item => item.Designs));
+                _librarian.Children.OfType<Profile>());
             return $"design image: updated '{name}'.";
         }
 

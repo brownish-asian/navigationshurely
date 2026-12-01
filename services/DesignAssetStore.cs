@@ -61,21 +61,148 @@ namespace navigationshurely.services
             return extension is ".png" or ".jpg" or ".jpeg" or ".bmp" or ".gif" or ".tif" or ".tiff";
         }
 
-        public static void DeleteIfUnused(string path, System.Collections.Generic.IEnumerable<DesignElement> remaining)
+        /// <summary>
+        /// Deletes a managed asset only when no profile background or image design
+        /// still refers to it. Background-only imports are profile references too;
+        /// considering designs alone can otherwise delete a wallpaper still in use.
+        /// </summary>
+        public static void DeleteIfUnused(string path, System.Collections.Generic.IEnumerable<Profile> profiles)
         {
-            if (string.IsNullOrWhiteSpace(path)) return;
-            foreach (DesignElement element in remaining)
-                if (string.Equals(element.ImagePath, path, StringComparison.OrdinalIgnoreCase))
-                    return;
+            if (string.IsNullOrWhiteSpace(path))
+                return;
+
+            if (IsReferencedByProfiles(path, profiles))
+                return;
+
+            TryDeleteManagedAsset(path);
+        }
+
+        /// <summary>
+        /// Removes abandoned imports from the managed asset folder. This is safe
+        /// to run after profile restoration because every live profile background
+        /// and image design is checked before an asset is removed.
+        /// </summary>
+        public static void CleanupUnusedAssets(System.Collections.Generic.IEnumerable<Profile> profiles)
+        {
+            ArgumentNullException.ThrowIfNull(profiles);
+            if (!Directory.Exists(AssetDirectory))
+                return;
+
+            var referencedAssets = new System.Collections.Generic.HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (Profile profile in profiles)
+            {
+                AddManagedPath(referencedAssets, profile.BackgroundImagePath);
+
+                foreach (DesignElement design in profile.Designs)
+                {
+                    if (design.Kind == navigationshurely.models.DesignKind.Image)
+                        AddManagedPath(referencedAssets, design.ImagePath);
+                }
+            }
+
+            string[] assetFiles;
+            try
+            {
+                assetFiles = Directory.GetFiles(AssetDirectory);
+            }
+            catch
+            {
+                // Cleanup is best-effort. An inaccessible folder must not stop startup.
+                return;
+            }
+
+            foreach (string assetPath in assetFiles)
+            {
+                try
+                {
+                    string fullPath = Path.GetFullPath(assetPath);
+                    if (IsImageFile(fullPath) && !referencedAssets.Contains(fullPath))
+                        File.Delete(fullPath);
+                }
+                catch
+                {
+                    // A locked asset must not stop startup.
+                }
+            }
+        }
+
+        private static bool IsReferencedByProfiles(
+            string path,
+            System.Collections.Generic.IEnumerable<Profile> profiles)
+        {
+            ArgumentNullException.ThrowIfNull(profiles);
+
+            foreach (Profile profile in profiles)
+            {
+                if (PathsEqual(profile.BackgroundImagePath, path))
+                    return true;
+
+                foreach (DesignElement design in profile.Designs)
+                {
+                    if (design.Kind == navigationshurely.models.DesignKind.Image &&
+                        PathsEqual(design.ImagePath, path))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static void AddManagedPath(
+            System.Collections.Generic.HashSet<string> paths,
+            string? path)
+        {
+            if (!IsStoredAsset(path))
+                return;
 
             try
             {
+                paths.Add(Path.GetFullPath(path!));
+            }
+            catch
+            {
+                // Ignore malformed references; they cannot identify a managed file.
+            }
+        }
+
+        private static bool PathsEqual(string? first, string second)
+        {
+            if (string.IsNullOrWhiteSpace(first) || string.IsNullOrWhiteSpace(second))
+                return false;
+
+            try
+            {
+                return string.Equals(
+                    Path.GetFullPath(first),
+                    Path.GetFullPath(second),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        private static void TryDeleteManagedAsset(string path)
+        {
+            try
+            {
                 string full = Path.GetFullPath(path);
-                string root = Path.GetFullPath(AssetDirectory) + Path.DirectorySeparatorChar;
+                string root = Path.GetFullPath(AssetDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+
                 if (full.StartsWith(root, StringComparison.OrdinalIgnoreCase) && File.Exists(full))
                     File.Delete(full);
             }
-            catch { /* An unused asset can be cleaned up later; UI removal must still succeed. */ }
+            catch
+            {
+                // An unused asset can be cleaned up later; UI removal must still succeed.
+            }
         }
 
         private static string MakeSafeFileName(string name)
@@ -84,6 +211,29 @@ namespace navigationshurely.services
                 name = name.Replace(invalid, '_');
             name = name.Replace(' ', '_');
             return string.IsNullOrWhiteSpace(name) ? "image" : name;
+        }
+
+        public static bool IsStoredAsset(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return false;
+
+            try
+            {
+                string fullPath = Path.GetFullPath(path);
+
+                string root = Path.GetFullPath(AssetDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+
+                return fullPath.StartsWith(
+                    root,
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 }

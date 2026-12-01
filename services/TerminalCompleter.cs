@@ -234,7 +234,7 @@ namespace navigationshurely.services
             if (commandName == "design" && currentCommand.Count == 2 &&
                 currentCommand[1].Value.Equals("image", StringComparison.OrdinalIgnoreCase))
             {
-                return new[] { "import", "paste", "cycle", "background", "remove" }
+                return new[] { "import", "paste", "cycle", "background", "remove", "background-import"}
                     .Where(value => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                     .Select(value => FormatCandidate(value, quote))
                     .ToList();

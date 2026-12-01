@@ -214,17 +214,33 @@ namespace navigationshurely
             bool initialIsProfileImage = initialProfile.Designs.Any(design =>
                 design.Kind == DesignKind.Image &&
                 string.Equals(design.ImagePath, initialBackground, StringComparison.OrdinalIgnoreCase));
+
+            bool initialIsStoredAsset =
+                DesignAssetStore.IsStoredAsset(initialBackground);
+
             if (string.IsNullOrWhiteSpace(initialBackground) || !File.Exists(initialBackground) ||
-                (!initialIsBuiltin && !initialIsProfileImage))
+                (!initialIsBuiltin && !initialIsProfileImage && !initialIsStoredAsset))
             {
-                initialBackground = !string.IsNullOrWhiteSpace(plumber.LastImageFilePath) &&
-                                    File.Exists(plumber.LastImageFilePath) &&
-                                    (BuiltInBackgrounds.Contains(plumber.LastImageFilePath, StringComparer.OrdinalIgnoreCase) ||
-                                     initialProfile.Designs.Any(design => design.Kind == DesignKind.Image &&
-                                         string.Equals(design.ImagePath, plumber.LastImageFilePath, StringComparison.OrdinalIgnoreCase)))
-                    ? plumber.LastImageFilePath
-                    : BuiltInBackgrounds[0];
+                string lastImage = plumber.LastImageFilePath;
+
+                bool lastImageIsBuiltin =
+                    BuiltInBackgrounds.Contains(lastImage, StringComparer.OrdinalIgnoreCase);
+
+                bool lastImageIsProfileImage = initialProfile.Designs.Any(design =>
+                    design.Kind == DesignKind.Image &&
+                    string.Equals(design.ImagePath, lastImage, StringComparison.OrdinalIgnoreCase));
+
+                bool lastImageIsStoredAsset =
+                    DesignAssetStore.IsStoredAsset(lastImage);
+
+                initialBackground =
+                    !string.IsNullOrWhiteSpace(lastImage) &&
+                    File.Exists(lastImage) &&
+                    (lastImageIsBuiltin || lastImageIsProfileImage || lastImageIsStoredAsset)
+                        ? lastImage
+                        : BuiltInBackgrounds[0];
             }
+
             initialProfile.BackgroundImagePath = initialBackground;
 
             kingState = new KingState(librarian)
@@ -301,6 +317,11 @@ namespace navigationshurely
                 SetBackgroundImage(backgroundImagePath, updateProfile: false);
                 librarian.CurrentProfile.BackgroundImagePath = backgroundImagePath;
             }
+
+            // Remove imported files left behind by older background-import runs,
+            // but retain every image still referenced by any profile or design.
+            DesignAssetStore.CleanupUnusedAssets(librarian.Children.OfType<Profile>());
+
             optionsVisible = plumber.LastOptionsHint;
 
             transparentBrush = CreateFrozenBrush(
@@ -409,12 +430,14 @@ namespace navigationshurely
                     bool isProfileImage = activeProfile.Designs.Any(design =>
                         design.Kind == DesignKind.Image &&
                         string.Equals(design.ImagePath, nextBackground, StringComparison.OrdinalIgnoreCase));
+                    bool isStoredAsset = DesignAssetStore.IsStoredAsset(nextBackground);
                     if (string.IsNullOrWhiteSpace(nextBackground) || !File.Exists(nextBackground) ||
-                        (!isBuiltin && !isProfileImage))
+                        (!isBuiltin && !isProfileImage && !isStoredAsset))
                         nextBackground = BuiltInBackgrounds[0];
                     SetBackgroundImage(nextBackground);
                 }
                 else if (System.IO.Path.IsPathRooted(backgroundImagePath) &&
+                         !DesignAssetStore.IsStoredAsset(backgroundImagePath) &&
                          !activeProfile.Designs.Any(design =>
                              design.Kind == DesignKind.Image &&
                              string.Equals(design.ImagePath, backgroundImagePath, StringComparison.OrdinalIgnoreCase)))
