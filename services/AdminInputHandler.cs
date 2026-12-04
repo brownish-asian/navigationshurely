@@ -13,6 +13,8 @@ namespace navigationshurely.services
         private string InputText = string.Empty;
         private int CursorPosition;
         private bool shipOut = false;
+        private bool secretInputMode;
+        private string secretPrompt = string.Empty;
         public Func<string>? WorkingDirectoryProvider { get; set; }
 
         // History navigation.
@@ -27,6 +29,9 @@ namespace navigationshurely.services
         private int completionLastCursor = -1;
 
         public event Action? PassTheMessageToSession;
+        public event Action? SecretInputCancelled;
+
+        public bool IsSecretInputMode => secretInputMode;
 
         // Supplied by AdminWindow.
         public Func<IReadOnlyList<string>>? HistoryProvider { get; set; }
@@ -45,17 +50,76 @@ namespace navigationshurely.services
 
         public string DisplayString()
         {
-            return PromptPrefix() + InputText;
+            string prompt = PromptPrefix();
+
+            return secretInputMode
+                ? prompt + secretPrompt + new string('*', InputText.Length)
+                : prompt + InputText;
         }
 
         public int CursorIndex()
         {
-            return CursorPosition + PromptPrefix().Length;
+            int prefixLength = PromptPrefix().Length;
+            if (secretInputMode)
+                prefixLength += secretPrompt.Length;
+
+            return CursorPosition + prefixLength;
         }
 
         public string CommandString()
         {
-            return InputText;
+            // Defensive guard: callers cannot accidentally retrieve a password
+            // buffer through the ordinary terminal-command API.
+            return secretInputMode ? string.Empty : InputText;
+        }
+
+        /// <summary>
+        /// Switches the input line into a masked prompt. Secret input uses the
+        /// same key-event pipeline as normal commands but is never history or
+        /// completion-enabled.
+        /// </summary>
+        public void BeginSecretInput(string prompt)
+        {
+            if (string.IsNullOrWhiteSpace(prompt))
+                throw new ArgumentException("A secret prompt is required.", nameof(prompt));
+
+            InputText = string.Empty;
+            CursorPosition = 0;
+            shipOut = false;
+            secretPrompt = prompt;
+            secretInputMode = true;
+
+            ResetHistoryNavigation();
+            InvalidateCompletion();
+        }
+
+        /// <summary>
+        /// Returns the submitted secret and immediately clears it from the
+        /// input handler, returning the line to its ordinary terminal state.
+        /// </summary>
+        public string ConsumeSecretInput()
+        {
+            if (!secretInputMode)
+                throw new InvalidOperationException("There is no active secret prompt.");
+
+            string secret = InputText;
+            secretInputMode = false;
+            secretPrompt = string.Empty;
+            Clear();
+            return secret;
+        }
+
+        public void CancelSecretInput(bool notify = true)
+        {
+            if (!secretInputMode)
+                return;
+
+            secretInputMode = false;
+            secretPrompt = string.Empty;
+            Clear();
+
+            if (notify)
+                SecretInputCancelled?.Invoke();
         }
 
         // ----------------------------------------------------
@@ -76,6 +140,12 @@ namespace navigationshurely.services
 
             // AltGr is used to produce characters on many keyboard layouts.
             bool altGr = control && alt && Keyboard.IsKeyDown(Key.RightAlt);
+
+            if (secretInputMode)
+            {
+                ProcessSecretInputKey(key, e, control, alt, altGr);
+                return;
+            }
 
             if (altGr)
             {
@@ -113,6 +183,104 @@ namespace navigationshurely.services
             }
 
             ProcessCharacterKey(key, e);
+        }
+
+        private void ProcessSecretInputKey(
+            Key key,
+            KeyEventArgs e,
+            bool control,
+            bool alt,
+            bool altGr)
+        {
+            if (altGr)
+            {
+                ProcessCharacterKey(key, e);
+                return;
+            }
+
+            if (control)
+            {
+                switch (key)
+                {
+                    case Key.A:
+                        MoveCaret(0);
+                        break;
+                    case Key.E:
+                        MoveCaret(InputText.Length);
+                        break;
+                    case Key.H:
+                    case Key.Back:
+                        DeletePreviousCharacter();
+                        break;
+                    case Key.D:
+                    case Key.Delete:
+                        DeleteRange(CursorPosition, 1);
+                        break;
+                    case Key.C:
+                        CancelSecretInput();
+                        break;
+                }
+
+                // Do not allow history, completion or clipboard shortcuts
+                // while a password is being entered.
+                e.Handled = true;
+                return;
+            }
+
+            if (alt)
+            {
+                e.Handled = true;
+                return;
+            }
+
+            switch (key)
+            {
+                case Key.Enter:
+                    e.Handled = true;
+                    PassTheMessageToSession?.Invoke();
+                    return;
+
+                case Key.Escape:
+                    e.Handled = true;
+                    CancelSecretInput();
+                    return;
+
+                case Key.Back:
+                    DeletePreviousCharacter();
+                    e.Handled = true;
+                    return;
+
+                case Key.Delete:
+                    DeleteRange(CursorPosition, 1);
+                    e.Handled = true;
+                    return;
+
+                case Key.Left:
+                    MoveCaret(CursorPosition - 1);
+                    e.Handled = true;
+                    return;
+
+                case Key.Right:
+                    MoveCaret(CursorPosition + 1);
+                    e.Handled = true;
+                    return;
+
+                case Key.Home:
+                    MoveCaret(0);
+                    e.Handled = true;
+                    return;
+
+                case Key.End:
+                    MoveCaret(InputText.Length);
+                    e.Handled = true;
+                    return;
+
+                default:
+                    ProcessCharacterKey(key, e);
+                    if (!e.Handled)
+                        e.Handled = true;
+                    return;
+            }
         }
 
         public void Clear()

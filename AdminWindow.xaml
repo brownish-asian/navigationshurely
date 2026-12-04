@@ -4,19 +4,30 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:navigationshurely"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         mc:Ignorable="d"
-        Title="AdminWindow"
+        Title="NavigationShurely Terminal"
         Height="450"
         Width="800"
-        ResizeMode="NoResize"
+        MinHeight="300"
+        MinWidth="480"
+        ResizeMode="CanResizeWithGrip"
         SnapsToDevicePixels="true"
-        AllowsTransparency="True"
+        AllowsTransparency="False"
         WindowStyle="None"
         Background="Transparent"
         x:Name="AdminScreen"
         Loaded="AdminScreen_Loaded"
         ShowInTaskbar="false">
 
+    <!-- Borderless terminal with native resize hit-testing and a draggable header. -->
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="34"
+                            ResizeBorderThickness="8"
+                            GlassFrameThickness="0"
+                            CornerRadius="0"
+                            UseAeroCaptionButtons="False"/>
+    </shell:WindowChrome.WindowChrome>
 
     <Border x:Name="AdminSession"
             CornerRadius="15, 0, 0, 15"
@@ -34,16 +45,41 @@
         <Grid>
 
             <Grid.RowDefinitions>
+                <RowDefinition Height="34"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
+
+            <!-- Draggable title strip. The controls remain clickable inside WindowChrome. -->
+            <Border Grid.Row="0" Background="#202936" Padding="12,4">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="NAVIGATIONSHURELY TERMINAL"
+                               Foreground="#DCE5EF" FontFamily="Consolas"
+                               FontSize="12" FontWeight="Bold" VerticalAlignment="Center"/>
+                    <Button Grid.Column="1" Content="—" Width="34" Height="24" Margin="0,0,5,0"
+                            Padding="0" Background="#344252" Foreground="#F3F6FA"
+                            BorderThickness="0" ToolTip="Minimise terminal"
+                            Focusable="False" shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                            Click="TerminalMinimise_Click"/>
+                    <Button Grid.Column="2" Content="×" Width="34" Height="24"
+                            Padding="0" Background="#344252" Foreground="#F3F6FA"
+                            BorderThickness="0" ToolTip="Close terminal"
+                            Focusable="False" shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                            Click="TerminalClose_Click"/>
+                </Grid>
+            </Border>
 
             <!-- ============================================= -->
             <!-- NORMAL TERMINAL                               -->
             <!-- ============================================= -->
 
             <ScrollViewer x:Name="TerminalScrollViewer"
-                          Grid.Row="0"
+                          Grid.Row="1"
                           VerticalScrollBarVisibility="Hidden"
                           HorizontalScrollBarVisibility="Disabled"
                           Padding="30">
@@ -66,7 +102,7 @@
             </ScrollViewer>
 
             <TextBox x:Name="AdminInputDisplay"
-                     Grid.Row="1"
+                     Grid.Row="2"
                      IsReadOnly="True"
                      IsReadOnlyCaretVisible="True"
                      Focusable="True"
@@ -93,7 +129,7 @@
             <!-- ============================================= -->
 
             <Grid x:Name="VimLayout"
-                  Grid.Row="0"
+                  Grid.Row="1"
                   Grid.RowSpan="2"
                   Visibility="Collapsed"
                   Background="#1e1e1e"

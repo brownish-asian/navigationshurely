@@ -28,7 +28,21 @@ namespace navigationshurely
         private readonly TerminalOrganiser _organiser = new();
         private readonly Tokeniser _tokeniser = new();
         private readonly Processor processor;
+        private readonly AdminSecurityService _adminSecurity;
         private VimEditorSession? _vimEditor;
+
+        private enum SecurityInputStage
+        {
+            None,
+            VerifyForRevocation,
+            VerifyCurrentPassword,
+            EnterNewPassword,
+            ConfirmNewPassword
+        }
+
+        private SecurityInputStage _securityInputStage;
+        private string? _pendingCurrentPassword;
+        private string? _pendingNewPassword;
 
         private VimMode? _lastVimMode;
 
@@ -50,14 +64,20 @@ namespace navigationshurely
             $"{processor.DiagnosticsSnapshot()}; TranscriptRows={_organiser.Transcript.Count}; " +
             $"HistoryEntries={_organiser.History.Count}; VimOpen={_vimEditor != null}; " +
             $"VimMode={_vimEditor?.Mode.ToString() ?? "<closed>"}; Visible={IsVisible}; " +
-            $"InputBuffer=\"{_inputHandler.CommandString()}\"";
+            $"InputBuffer=\"{(_inputHandler.IsSecretInputMode ? "<hidden>" : _inputHandler.CommandString())}\"";
 
-        public AdminWindow(KingState kingState, Librarian librarian, DiagnosticsService? diagnostics = null)
+        public AdminWindow(
+            KingState kingState,
+            Librarian librarian,
+            AdminSecurityService adminSecurity,
+            DiagnosticsService? diagnostics = null)
         {
             InitializeComponent();
             PreviewKeyDown += AdminWindow_PreviewKeyDown;
             VimCommandInput.PreviewTextInput += VimCommandInput_PreviewTextInput;
             _diagnostics = diagnostics;
+            _adminSecurity = adminSecurity ??
+                throw new ArgumentNullException(nameof(adminSecurity));
             TerminalOutput.ItemsSource = _organiser.Transcript;
             this.kingState = kingState;
             this.librarian = librarian;
@@ -82,6 +102,7 @@ namespace navigationshurely
             processor.VimRequested += OpenVimEditor;
             processor.FreeMoveRequested += QueueFreeMoveRequested;
             processor.TestModeRequested += QueueTestModeRequested;
+            processor.AdminSecurityCommandRequested += BeginAdminSecurityCommand;
             processor.ImagePasteRequested += name => ImagePasteRequested?.Invoke(name);
             processor.SetBackgroundRequested += path => SetBackgroundRequested?.Invoke(path);
 
@@ -89,6 +110,13 @@ namespace navigationshurely
             AdminInputDisplay.Focus();
 
             _inputHandler.PassTheMessageToSession += SendOffToZsh;
+            _inputHandler.SecretInputCancelled += HandleSecretInputCancelled;
+
+            Closed += (_, _) =>
+            {
+                _inputHandler.CancelSecretInput(notify: false);
+                ClearPendingSecuritySecrets();
+            };
         }
 
         /// <summary>
@@ -134,9 +162,11 @@ namespace navigationshurely
                 if (!IsVisible || !IsLoaded)
                     return;
 
-                // Activate the terminal even if a Vim session is open. Restore
-                // focus to the current Vim surface rather than leaving focus on
-                // the owner window after a FreeMove transition.
+                // Restore a minimised terminal when the user explicitly returns
+                // to this window, then focus the current Vim/command surface.
+                if (WindowState == WindowState.Minimized)
+                    WindowState = WindowState.Normal;
+
                 Activate();
 
                 if (_vimEditor != null)
@@ -258,6 +288,16 @@ namespace navigationshurely
             };
 
             PopupSlide.BeginAnimation(TranslateTransform.XProperty, slideIn);
+        }
+
+        private void TerminalMinimise_Click(object sender, RoutedEventArgs e)
+        {
+            WindowState = WindowState.Minimized;
+        }
+
+        private void TerminalClose_Click(object sender, RoutedEventArgs e)
+        {
+            Close();
         }
 
         private void UpdateCommandLine()
@@ -392,6 +432,9 @@ namespace navigationshurely
             // Ctrl+R: redo.
             if (control)
             {
+                if (_vimEditor.IsWaitingForFindCharacter)
+                    _vimEditor.CancelPendingFind();
+
                 if (key == Key.R &&
                     _vimEditor.Mode == VimMode.Normal)
                 {
@@ -481,6 +524,19 @@ namespace navigationshurely
             // ---------------------------------------------------------
             // NORMAL MODE
             // ---------------------------------------------------------
+
+            // f/F waits for printable text. Navigation and editing keys are
+            // not valid find targets, so cancel the pending motion rather
+            // than accidentally treating an arrow key as its letter alias.
+            if (_vimEditor.IsWaitingForFindCharacter &&
+                key is Key.Enter or Key.Tab or Key.Back or Key.Delete or
+                    Key.Left or Key.Right or Key.Up or Key.Down or Key.Home or Key.End)
+            {
+                _vimEditor.CancelPendingFind();
+                e.Handled = true;
+                UpdateVimDisplay();
+                return;
+            }
 
             switch (key)
             {
@@ -605,9 +661,11 @@ namespace navigationshurely
 
         private void AdminWindow_PreviewKeyDown(object sender, KeyEventArgs e)
         {
-            // Window-level tunnelling sees every terminal child surface exactly
-            // once, including read-only prompt, Vim buffer and Vim command line.
-            _diagnostics?.RecordKey("Terminal", e);
+            // Never record password keystrokes, even in the temporary diagnostics
+            // console. The masked prompt still receives them through the normal
+            // AdminInputHandler key-event path.
+            if (!_inputHandler.IsSecretInputMode)
+                _diagnostics?.RecordKey("Terminal", e);
         }
 
         private void AdminInputDisplay_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -618,7 +676,8 @@ namespace navigationshurely
 
         private void AdminInputDisplay_PreviewTextInput(object sender, TextCompositionEventArgs e)
         {
-            _diagnostics?.RecordTextInput("Terminal", e.Text, e.OriginalSource);
+            if (!_inputHandler.IsSecretInputMode)
+                _diagnostics?.RecordTextInput("Terminal", e.Text, e.OriginalSource);
         }
 
         private void AdminScreen_Loaded(object sender, RoutedEventArgs e)
@@ -644,6 +703,15 @@ namespace navigationshurely
 
         private void SendOffToZsh()
         {
+            // Secret submissions are deliberately handled before ordinary
+            // command processing: do not add them to history, transcript or
+            // diagnostics, even when the submitted value is empty.
+            if (_inputHandler.IsSecretInputMode)
+            {
+                HandleSecretInputSubmission();
+                return;
+            }
+
             string userCommand = _inputHandler.CommandString().Trim();
 
             if (string.IsNullOrWhiteSpace(userCommand))
@@ -671,6 +739,13 @@ namespace navigationshurely
 
                 _organiser.AddResponse(response);
                 _diagnostics?.Record(nameof(AdminWindow), "TERMINAL RESPONSE", response);
+
+                if (_inputHandler.IsSecretInputMode)
+                {
+                    UpdateCommandLine();
+                    ScrollTerminalToBottom();
+                    return;
+                }
             }
             catch (Exception ex)
             {
@@ -688,6 +763,188 @@ namespace navigationshurely
                     "Input cleaned and transcript updated.",
                     $"TranscriptRows={_organiser.Transcript.Count}; HistoryEntries={_organiser.History.Count}; {librarian.DiagnosticsSnapshot()}");
             }
+        }
+
+        private void BeginAdminSecurityCommand(string operation)
+        {
+            ClearPendingSecuritySecrets();
+
+            if (operation.Equals("revoke", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!_adminSecurity.HasRevocationPassword)
+                {
+                    _organiser.AddResponse(
+                        "No revocation password is configured. Run 'passwd' before using 'sudo -k'.");
+                    return;
+                }
+
+                _securityInputStage = SecurityInputStage.VerifyForRevocation;
+                BeginSecretPrompt("Revocation password: ");
+                return;
+            }
+
+            if (operation.Equals("passwd", StringComparison.OrdinalIgnoreCase))
+            {
+                _securityInputStage = _adminSecurity.HasRevocationPassword
+                    ? SecurityInputStage.VerifyCurrentPassword
+                    : SecurityInputStage.EnterNewPassword;
+
+                BeginSecretPrompt(
+                    _securityInputStage == SecurityInputStage.VerifyCurrentPassword
+                        ? "Current revocation password: "
+                        : "New revocation password: ");
+                return;
+            }
+
+            _organiser.AddResponse($"Unknown security operation: {operation}");
+        }
+
+        private void BeginSecretPrompt(string prompt)
+        {
+            _inputHandler.BeginSecretInput(prompt);
+            UpdateCommandLine();
+            AdminInputDisplay.Focus();
+            Keyboard.Focus(AdminInputDisplay);
+        }
+
+        private void HandleSecretInputSubmission()
+        {
+            string secret = _inputHandler.ConsumeSecretInput();
+
+            try
+            {
+                switch (_securityInputStage)
+                {
+                    case SecurityInputStage.VerifyForRevocation:
+                        HandleRevocationPassword(secret);
+                        break;
+
+                    case SecurityInputStage.VerifyCurrentPassword:
+                        if (!_adminSecurity.VerifyRevocationPassword(secret))
+                        {
+                            _organiser.AddResponse("Authentication failed. The password was not changed.");
+                            _securityInputStage = SecurityInputStage.None;
+                            break;
+                        }
+
+                        _pendingCurrentPassword = secret;
+                        _securityInputStage = SecurityInputStage.EnterNewPassword;
+                        BeginSecretPrompt("New revocation password: ");
+                        break;
+
+                    case SecurityInputStage.EnterNewPassword:
+                        if (string.IsNullOrWhiteSpace(secret) ||
+                            secret.Length < AdminSecurityService.MinimumPasswordLength)
+                        {
+                            _organiser.AddResponse(
+                                $"Choose a non-blank password containing at least {AdminSecurityService.MinimumPasswordLength} characters. Nothing was changed.");
+                            _securityInputStage = SecurityInputStage.None;
+                            _pendingCurrentPassword = null;
+                            break;
+                        }
+
+                        _pendingNewPassword = secret;
+                        _securityInputStage = SecurityInputStage.ConfirmNewPassword;
+                        BeginSecretPrompt("Confirm new revocation password: ");
+                        break;
+
+                    case SecurityInputStage.ConfirmNewPassword:
+                        if (!string.Equals(
+                            _pendingNewPassword,
+                            secret,
+                            StringComparison.Ordinal))
+                        {
+                            _organiser.AddResponse("The passwords did not match. Nothing was changed.");
+                            _securityInputStage = SecurityInputStage.None;
+                            ClearPendingSecuritySecrets();
+                            break;
+                        }
+
+                        if (_adminSecurity.ChangeRevocationPassword(
+                            _pendingCurrentPassword,
+                            secret,
+                            out string error))
+                        {
+                            _organiser.AddResponse("Revocation password saved.");
+                        }
+                        else
+                        {
+                            _organiser.AddResponse(error);
+                        }
+
+                        _securityInputStage = SecurityInputStage.None;
+                        ClearPendingSecuritySecrets();
+                        break;
+
+                    default:
+                        _organiser.AddResponse("There is no active password operation.");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                _diagnostics?.Record(
+                    nameof(AdminWindow),
+                    "SECURITY ERROR",
+                    "A password operation failed.",
+                    ex.ToString());
+                _organiser.AddResponse(
+                    "The security change could not be saved. Your current admin access was left unchanged.");
+                _securityInputStage = SecurityInputStage.None;
+                ClearPendingSecuritySecrets();
+            }
+            finally
+            {
+                UpdateCommandLine();
+                ScrollTerminalToBottom();
+            }
+        }
+
+        private void HandleRevocationPassword(string suppliedPassword)
+        {
+            if (!_adminSecurity.VerifyRevocationPassword(suppliedPassword))
+            {
+                _diagnostics?.Record(
+                    nameof(AdminWindow),
+                    "SECURITY",
+                    "Admin revocation authentication failed.");
+                _organiser.AddResponse("Authentication failed. Admin privileges were not changed.");
+                _securityInputStage = SecurityInputStage.None;
+                return;
+            }
+
+            if (!_adminSecurity.RevokeAdminPrivileges())
+            {
+                _organiser.AddResponse("No matching saved admin identity was found; access was not changed.");
+                _securityInputStage = SecurityInputStage.None;
+                return;
+            }
+
+            _diagnostics?.Record(
+                nameof(AdminWindow),
+                "SECURITY",
+                "Saved admin identity revoked for the current Windows account.");
+            _organiser.AddResponse(
+                "Admin privileges revoked for this Windows account. Closing the terminal...");
+            _securityInputStage = SecurityInputStage.None;
+            Exit();
+        }
+
+        private void HandleSecretInputCancelled()
+        {
+            _securityInputStage = SecurityInputStage.None;
+            ClearPendingSecuritySecrets();
+            _organiser.AddResponse("Password operation cancelled.");
+            UpdateCommandLine();
+            ScrollTerminalToBottom();
+        }
+
+        private void ClearPendingSecuritySecrets()
+        {
+            _pendingCurrentPassword = null;
+            _pendingNewPassword = null;
+
+            _securityInputStage = SecurityInputStage.None;
         }
 
         private void ScrollTerminalToBottom()

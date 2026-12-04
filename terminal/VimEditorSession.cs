@@ -44,6 +44,14 @@ namespace navigationshurely.terminal
         private char _pendingTextObject;
         private bool _pendingG;
 
+        // f/F are two-key motions: the first key selects direction and the
+        // next printable character is the target. ; and , repeat the last find.
+        private char _pendingFindDirection;
+        private int _pendingFindCount = 1;
+        private char _pendingFindOperator;
+        private char _lastFindCharacter;
+        private char _lastFindDirection;
+
         public string FilePath { get; }
 
         public string Text { get; private set; }
@@ -53,6 +61,9 @@ namespace navigationshurely.terminal
         public VimMode Mode { get; private set; }
 
         public string StatusMessage { get; private set; } = string.Empty;
+
+        public bool IsWaitingForFindCharacter =>
+            _pendingFindDirection != '\0';
 
         public bool IsModified =>
             !string.Equals(Text, _savedText, StringComparison.Ordinal);
@@ -93,6 +104,43 @@ namespace navigationshurely.terminal
         {
             if (Mode != VimMode.Normal)
                 return false;
+
+            // -------------------------------------------------
+            // FIND CHARACTER COMPLETION (f/F + target)
+            // -------------------------------------------------
+
+            if (_pendingFindDirection != '\0')
+            {
+                char direction = _pendingFindDirection;
+                int findCount = _pendingFindCount;
+                char operation = _pendingFindOperator;
+
+                _pendingFindDirection = '\0';
+                _pendingFindCount = 1;
+                _pendingFindOperator = '\0';
+
+                if (char.IsControl(key) || key == '\n' || key == '\r')
+                {
+                    _pendingOperator = '\0';
+                    _operatorCount = 1;
+                    StatusMessage = "Find requires a printable character.";
+                    return true;
+                }
+
+                int origin = CursorPosition;
+                if (FindCharacter(key, direction, findCount, remember: true) &&
+                    operation != '\0')
+                {
+                    int target = CursorPosition;
+                    CursorPosition = origin;
+
+                    int rangeStart = direction == 'f' ? origin : target;
+                    int rangeEnd = direction == 'f' ? target + 1 : origin + 1;
+                    ApplyRangeOperator(operation, rangeStart, rangeEnd);
+                }
+
+                return true;
+            }
 
             // -------------------------------------------------
             // TEXT OBJECT COMPLETION
@@ -247,6 +295,19 @@ namespace navigationshurely.terminal
 
                 int current = GetLineIndex(CursorPosition);
 
+                if (key is 'f' or 'F')
+                {
+                    _pendingFindDirection = key;
+                    _pendingFindCount = totalCount;
+                    _pendingFindOperator = operation;
+                    _pendingOperator = '\0';
+                    _operatorCount = 1;
+                    StatusMessage = key == 'f'
+                        ? "Find forward: type a character."
+                        : "Find backward: type a character.";
+                    return true;
+                }
+
                 ClearPending();
 
                 // Vertical operator motions are linewise.
@@ -339,6 +400,23 @@ namespace navigationshurely.terminal
                         count);
 
                     ClampNormalCursor();
+                    break;
+
+                case 'f':
+                case 'F':
+                    _pendingFindDirection = key;
+                    _pendingFindCount = count;
+                    StatusMessage = key == 'f'
+                        ? "Find forward: type a character."
+                        : "Find backward: type a character.";
+                    break;
+
+                case ';':
+                    RepeatFind(forward: null, count);
+                    break;
+
+                case ',':
+                    RepeatFind(forward: false, count);
                     break;
 
                 case '0':
@@ -454,6 +532,87 @@ namespace navigationshurely.terminal
             }
 
             return true;
+        }
+
+        // =====================================================
+        // CHARACTER FIND MOTIONS
+        // =====================================================
+
+        private bool FindCharacter(
+            char target,
+            char direction,
+            int count,
+            bool remember)
+        {
+            if (target == '\n' || target == '\r' || char.IsControl(target))
+            {
+                StatusMessage = "Find requires a printable character.";
+                return false;
+            }
+
+            int step = direction == 'f' ? 1 : -1;
+            int position = CursorPosition + step;
+            int remaining = Math.Max(1, count);
+
+            while (position >= 0 && position < Text.Length)
+            {
+                // Vim f/F search only within the current line.
+                if (Text[position] == '\n')
+                    break;
+
+                if (Text[position] == target)
+                {
+                    remaining--;
+                    if (remaining == 0)
+                    {
+                        CursorPosition = position;
+                        if (remember)
+                        {
+                            _lastFindCharacter = target;
+                            _lastFindDirection = direction;
+                        }
+                        StatusMessage = string.Empty;
+                        ClampNormalCursor();
+                        return true;
+                    }
+                }
+
+                position += step;
+            }
+
+            // Failed searches do not move the cursor or overwrite the last
+            // successful find, so ; and , remain predictable.
+            StatusMessage = $"Character '{target}' not found on this line.";
+            ClampNormalCursor();
+            return false;
+        }
+
+        public bool CancelPendingFind()
+        {
+            if (_pendingFindDirection == '\0')
+                return false;
+
+            ClearPending();
+            StatusMessage = "Find cancelled.";
+            return true;
+        }
+
+        private void RepeatFind(bool? forward, int count)
+        {
+            if (_lastFindCharacter == '\0' ||
+                _lastFindDirection == '\0')
+            {
+                StatusMessage = "No previous f/F search to repeat.";
+                return;
+            }
+
+            bool useForward = forward ?? (_lastFindDirection == 'f');
+            char direction = useForward ? 'f' : 'F';
+            FindCharacter(
+                _lastFindCharacter,
+                direction,
+                count,
+                remember: false);
         }
 
         // =====================================================
@@ -1606,6 +1765,13 @@ namespace navigationshurely.terminal
                 return;
             }
 
+            if (_pendingFindDirection != '\0')
+            {
+                ClearPending();
+                StatusMessage = "Find cancelled.";
+                return;
+            }
+
             ClearPending();
         }
 
@@ -1616,6 +1782,9 @@ namespace navigationshurely.terminal
 
             _pendingOperator = '\0';
             _pendingTextObject = '\0';
+            _pendingFindDirection = '\0';
+            _pendingFindCount = 1;
+            _pendingFindOperator = '\0';
 
             _pendingG = false;
         }

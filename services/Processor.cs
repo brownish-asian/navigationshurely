@@ -41,6 +41,7 @@ namespace navigationshurely.services
         public event Action<string, string>? VimRequested;
         public event Action? FreeMoveRequested;
         public event Action? TestModeRequested;
+        public event Action<string>? AdminSecurityCommandRequested;
         public event Func<string, string?>? ImagePasteRequested;
         public event Action<string>? SetBackgroundRequested;
 
@@ -235,6 +236,30 @@ namespace navigationshurely.services
                     return args.Count == 0
                         ? "admin"
                         : "whoami: too many arguments.";
+
+                case "sudo":
+                    if (args.Count != 1 ||
+                        !args[0].Equals("-k", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "Usage: sudo -k";
+                    }
+
+                    // Treat this as a terminal-control command so no later
+                    // semicolon-separated statement runs while authentication
+                    // is being handled by the masked input prompt.
+                    exitRequested = true;
+                    RecordEvent(nameof(AdminSecurityCommandRequested), "revoke");
+                    AdminSecurityCommandRequested?.Invoke("revoke");
+                    return string.Empty;
+
+                case "passwd":
+                    if (args.Count != 0)
+                        return "Usage: passwd";
+
+                    exitRequested = true;
+                    RecordEvent(nameof(AdminSecurityCommandRequested), "passwd");
+                    AdminSecurityCommandRequested?.Invoke("passwd");
+                    return string.Empty;
 
                 case "freemove":
                     if (args.Count != 0)
@@ -1738,6 +1763,8 @@ namespace navigationshurely.services
                 "Other:\n" +
                 "  history             Display command history\n" +
                 "  whoami              Display current user\n" +
+                "  passwd              Set/change the hidden revocation password\n" +
+                "  sudo -k             Revoke this account's saved admin access\n" +
                 "  clear               Clear terminal\n" +
                 "  help                Display this manual\n" +
                 "  man command         Display command information\n" +
@@ -1758,7 +1785,7 @@ namespace navigationshurely.services
             if (args.Count != 1)
                 return GetHelp(new List<string>());
 
-            string command = args[0];
+            string command = args[0].ToLowerInvariant();
 
             return command switch
             {
@@ -1869,6 +1896,16 @@ namespace navigationshurely.services
                     "The changes are stored in that profile and follow it when switching profiles.",
 
                 "history" => "history\nDisplays previously entered commands.",
+
+                "passwd" =>
+                    "passwd\n" +
+                    "Sets the hidden admin-revocation password, or changes it after verifying the current password.\n" +
+                    $"The password must contain at least {AdminSecurityService.MinimumPasswordLength} characters. Input is masked and excluded from terminal history and diagnostics.",
+
+                "sudo" =>
+                    "sudo -k\n" +
+                    "Prompts for the hidden admin-revocation password, removes the current Windows account's saved admin identity from settings.json, and closes the terminal.\n" +
+                    "Configure the revocation password with 'passwd' before handing the admin session to someone else.",
 
                 "clear" => "clear\nClears the terminal transcript without deleting command history.",
 

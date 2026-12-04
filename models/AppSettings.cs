@@ -37,6 +37,15 @@ namespace navigationshurely.models
         // admin access to a different Windows account.
         public string AdminVerifiedUserIdentity { get; set; } = string.Empty;
 
+        // The terminal's revocation credential is stored as a salted PBKDF2 hash,
+        // never as the original password. Older settings files deserialize these
+        // properties as empty strings and remain compatible.
+        public string AdminRevocationPasswordHash { get; set; } = string.Empty;
+        public string AdminRevocationPasswordSalt { get; set; } = string.Empty;
+
+        // Used for one-time migrations of persisted profile defaults.
+        public int SettingsVersion { get; set; }
+
         public AppSettings()
         {
             LastImageFilePath = "images/dbw59.jpg";

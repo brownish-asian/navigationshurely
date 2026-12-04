@@ -296,12 +296,61 @@ namespace navigationshurely.terminal
             }
         }
 
+        /// <summary>
+        /// Applies the 7.3 Guided HUD text default to every saved profile.
+        /// Only the previous stock white value is migrated; custom foreground
+        /// colours are retained.
+        /// </summary>
+        public void MigrateGuidedHudTextToBlack()
+        {
+            foreach (Profile profile in Children.OfType<Profile>())
+            {
+                Config guidedHud = profile.GetControlConfig(Controls.GuidedHud);
+                if (string.Equals(
+                    guidedHud.Foreground.ToString(),
+                    System.Windows.Media.Brushes.White.ToString(),
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    guidedHud.Foreground = System.Windows.Media.Brushes.Black;
+                }
+            }
+        }
+
         private static void EnsureProfileConfigurations(Profile profile)
         {
             foreach (Controls control in Enum.GetValues(typeof(Controls)))
             {
                 if (profile.AskForConfig(control.ToString()) == null)
                     profile.AddData(new Config(control));
+            }
+
+            // Before 7.2 GuidedSearchBox was only a small Semicolon label inside
+            // the HUD and therefore had no configured rectangle. Move only those
+            // legacy Auto-sized configurations to the new standalone Search
+            // panel defaults. Existing custom colours are retained where possible.
+            Config searchConfig = profile.GetControlConfig(Controls.GuidedSearchBox);
+            if (double.IsNaN(searchConfig.Width) && double.IsNaN(searchConfig.Height))
+            {
+                Config defaults = new Config(Controls.GuidedSearchBox);
+                bool hasLegacyDefaultPalette =
+                    string.Equals(searchConfig.Foreground.ToString(), System.Windows.Media.Brushes.Black.ToString(), StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(searchConfig.Background.ToString(), System.Windows.Media.Brushes.Transparent.ToString(), StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(searchConfig.BorderBrush.ToString(), System.Windows.Media.Brushes.Transparent.ToString(), StringComparison.OrdinalIgnoreCase);
+
+                searchConfig.Left = defaults.Left;
+                searchConfig.Top = defaults.Top;
+                searchConfig.Width = defaults.Width;
+                searchConfig.Height = defaults.Height;
+                if (searchConfig.FontSize <= 12)
+                    searchConfig.FontSize = defaults.FontSize;
+
+                if (hasLegacyDefaultPalette)
+                {
+                    searchConfig.Foreground = defaults.Foreground;
+                    searchConfig.Background = defaults.Background;
+                    searchConfig.BorderBrush = defaults.BorderBrush;
+                    searchConfig.Accent = defaults.Accent;
+                }
             }
 
             profile.AttachConfigObservers();
@@ -967,6 +1016,7 @@ namespace navigationshurely.terminal
                         FontSize = config.FontSize,
                         ContentScale = config.ContentScale,
                         Visibility = config.Visibility,
+                        TextAlignment = config.TextAlignment,
                         Foreground = config.Foreground,
                         Background = config.Background,
                         BorderBrush = config.BorderBrush,

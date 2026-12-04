@@ -21,6 +21,8 @@ namespace navigationshurely.services
             "cls",
             "history",
             "whoami",
+            "passwd",
+            "sudo",
 
             "pwd",
             "ls",
@@ -66,6 +68,11 @@ namespace navigationshurely.services
             ["ls"] = new[]
             {
                 "-a", "-l", "--all", "--long"
+            },
+
+            ["sudo"] = new[]
+            {
+                "-k"
             },
 
             ["mkdir"] = new[]
@@ -234,7 +241,7 @@ namespace navigationshurely.services
             if (commandName == "design" && currentCommand.Count == 2 &&
                 currentCommand[1].Value.Equals("image", StringComparison.OrdinalIgnoreCase))
             {
-                return new[] { "import", "paste", "cycle", "background", "remove", "background-import"}
+                return new[] { "import", "paste", "cycle", "background", "remove", "background-import" }
                     .Where(value => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                     .Select(value => FormatCandidate(value, quote))
                     .ToList();

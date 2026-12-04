@@ -1,5 +1,5 @@
 ﻿<?xml version='1.0' encoding='utf-8'?>
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:d="http://schemas.microsoft.com/expression/blend/2008" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:local="clr-namespace:navigationshurely" xmlns:svc="clr-namespace:navigationshurely.services" x:Class="navigationshurely.MainWindow" mc:Ignorable="d" Title="NavigationShurely 6.7" Height="450" Width="800" WindowStyle="None" WindowState="Maximized" ResizeMode="NoResize" UseLayoutRounding="True" SnapsToDevicePixels="True">
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:d="http://schemas.microsoft.com/expression/blend/2008" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:local="clr-namespace:navigationshurely" xmlns:svc="clr-namespace:navigationshurely.services" x:Class="navigationshurely.MainWindow" mc:Ignorable="d" Title="NavigationShurely 7.3" Height="450" Width="800" WindowStyle="None" WindowState="Maximized" ResizeMode="NoResize" UseLayoutRounding="True" SnapsToDevicePixels="True">
     <Window.Resources>
         <svc:LayoutScaleConverter x:Key="LayoutScaleConverter"/>
 
@@ -73,6 +73,16 @@
                 <TextBlock Grid.Column="1" Text="{Binding VerseText}" Foreground="{Binding DataContext.ActiveProfile.RightListConfig.Foreground, RelativeSource={RelativeSource AncestorType={x:Type Window}}}" FontFamily="Consolas" FontSize="{Binding DataContext.ActiveProfile.RightListConfig.ContentScale, RelativeSource={RelativeSource AncestorType={x:Type Window}}, Converter={StaticResource LayoutScaleConverter}, ConverterParameter=10}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="{Binding DataContext.ActiveProfile.RightListConfig.ContentScale, RelativeSource={RelativeSource AncestorType={x:Type Window}}, Converter={StaticResource LayoutScaleConverter}, ConverterParameter='4,0,0,0'}" Padding="0" TextTrimming="None"/>
             </Grid>
         </DataTemplate>
+        <!-- Shared typography and profile foreground for Guided HUD buffers. -->
+        <Style x:Key="GuidedHudBufferTextStyle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{Binding ActiveProfile.GuidedHudConfig.Foreground, Mode=OneWay}"/>
+            <Setter Property="FontFamily" Value="Consolas"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="20"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="TextAlignment" Value="Center"/>
+        </Style>
+
         <!-- Shared colour palette -->
         <SolidColorBrush x:Key="AccentBrush" Color="#FFEEFF36"/>
         <SolidColorBrush x:Key="CoolAccentBrush" Color="#FF54C8FF"/>
@@ -310,6 +320,29 @@
                                                 <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" RecognizesAccessKey="False"/>
 
                                             </Border>
+                                            <ControlTemplate.Triggers>
+
+                                                <!-- Gentle highlight when the pointer enters -->
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="ItemBorder" Property="Background" Value="#E61A2230"/>
+                                                    <Setter TargetName="ItemBorder" Property="BorderThickness" Value="2"/>
+                                                </Trigger>
+
+                                                <!-- Keep keyboard selection visually restrained -->
+                                                <Trigger Property="IsSelected" Value="True">
+                                                    <Setter TargetName="ItemBorder" Property="Background" Value="#E6212938"/>
+                                                </Trigger>
+
+                                                <MultiTrigger>
+                                                    <MultiTrigger.Conditions>
+                                                        <Condition Property="IsSelected" Value="True"/>
+                                                        <Condition Property="IsMouseOver" Value="True"/>
+                                                    </MultiTrigger.Conditions>
+
+                                                    <Setter TargetName="ItemBorder" Property="Background" Value="#F02A3547"/>
+                                                </MultiTrigger>
+
+                                            </ControlTemplate.Triggers>
 
                                         </ControlTemplate>
                                     </Setter.Value>
@@ -321,6 +354,41 @@
 
                 </Border>
             </Grid>
+            <!-- Dedicated Guided Search panel. It is separate from the Semicolon command indicator. -->
+            <Border x:Name="searchBorder"
+                    Canvas.Left="{Binding ActiveProfile.GuidedSearchBoxConfig.Left, Mode=OneWay}"
+                    Canvas.Top="{Binding ActiveProfile.GuidedSearchBoxConfig.Top, Mode=OneWay}"
+                    Width="{Binding ActiveProfile.GuidedSearchBoxConfig.Width, Mode=OneWay}"
+                    Height="{Binding ActiveProfile.GuidedSearchBoxConfig.Height, Mode=OneWay}"
+                    Visibility="Collapsed"
+                    Background="{Binding ActiveProfile.GuidedSearchBoxConfig.Background, Mode=OneWay}"
+                    BorderBrush="{Binding ActiveProfile.GuidedSearchBoxConfig.BorderBrush, Mode=OneWay}"
+                    BorderThickness="1" CornerRadius="6" Padding="12,7"
+                    MinWidth="100" ClipToBounds="True"
+                    MouseEnter="GuidedSearchBox_MouseEnter"
+                    Panel.ZIndex="5">
+                <Border.RenderTransform>
+                    <TranslateTransform Y="0"/>
+                </Border.RenderTransform>
+                <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="SEARCH"
+                               Foreground="{Binding ActiveProfile.GuidedSearchBoxConfig.Accent, Mode=OneWay}"
+                               FontFamily="Consolas" FontWeight="Bold" FontSize="12"
+                               VerticalAlignment="Center" Margin="0,0,14,0"/>
+                    <TextBlock x:Name="guidedSearchText" Grid.Column="1" Text=""
+                               Foreground="{Binding ActiveProfile.GuidedSearchBoxConfig.Foreground, Mode=OneWay}"
+                               FontFamily="Consolas" FontWeight="SemiBold"
+                               FontSize="{Binding ActiveProfile.GuidedSearchBoxConfig.FontSize, Mode=OneWay}"
+                               TextAlignment="{Binding ActiveProfile.GuidedSearchBoxConfig.TextAlignment, Mode=OneWay}"
+                               TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center"/>
+                </Grid>
+            </Border>
+
             <!-- These Classic status elements remain independent layout objects. -->
             <TextBlock x:Name="frequencyBox" Text="" Background="{Binding ActiveProfile.FrequencyBoxConfig.Background, Mode=OneWay}" Foreground="{Binding ActiveProfile.FrequencyBoxConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" FontWeight="Bold"
                        FontSize="{Binding ActiveProfile.FrequencyBoxConfig.FontSize, Mode=OneWay}"
@@ -350,7 +418,7 @@
             <!-- Buffer box border -->
             <Border x:Name="bufferBoxBorder" Background="{Binding ActiveProfile.BufferBoxConfig.Background, Mode=OneWay}" BorderBrush="{Binding ActiveProfile.BufferBoxConfig.BorderBrush, Mode=OneWay}" CornerRadius="4" Padding="2" BorderThickness="2" Visibility="{Binding Visibility, ElementName=bufferBox}" Canvas.Left="1580" Canvas.Top="1048" Width="300">
 
-                <TextBlock x:Name="bufferBox" Text="" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="{Binding ActiveProfile.BufferBoxConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" FontWeight="Bold" FontSize="20"/>
+                <TextBlock x:Name="bufferBox" Text="" Visibility="Collapsed" HorizontalAlignment="Right" TextAlignment="Right" VerticalAlignment="Center" Foreground="{Binding ActiveProfile.BufferBoxConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" FontWeight="Bold" FontSize="20"/>
 
             </Border>
             <!-- Hints -->
@@ -363,11 +431,22 @@
                   Height="{Binding ActiveProfile.GuidedHudConfig.Height, Mode=OneWay}">
                 <Viewbox Stretch="Fill">
                     <Canvas x:Name="HudCanvas" Width="400" Height="90">
-                        <Border x:Name="searchBorder" Tag="S" MinWidth="64" Background="{Binding ActiveProfile.GuidedSearchBoxConfig.Background, Mode=OneWay}" BorderBrush="{Binding ActiveProfile.GuidedSearchBoxConfig.BorderBrush, Mode=OneWay}" CornerRadius="4" Padding="2" BorderThickness="2" VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="0,0,15,0" Cursor="Hand" ToolTip="Select Semicolon mode" MouseLeftButtonUp="GuidedModeBox_MouseLeftButtonUp" MouseEnter="GuidedLabel_MouseEnter" Canvas.Left="0" Canvas.Top="60">
-                            <Border.RenderTransform>
-                                <TranslateTransform Y="0"/>
-                            </Border.RenderTransform>
-                            <TextBlock x:Name="guidedLabel" Text="" Foreground="{Binding ActiveProfile.GuidedSearchBoxConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" FontWeight="Bold" FontSize="20"/>
+                        <!-- Semicolon commands remain part of the Guided HUD. Search has its own panel below. -->
+                        <Border x:Name="semicolonCommandBorder" Tag="S" MinWidth="64"
+                                Visibility="Collapsed"
+                                Background="{Binding ActiveProfile.GuidedHudConfig.Background, Mode=OneWay}"
+                                BorderBrush="{Binding ActiveProfile.GuidedHudConfig.BorderBrush, Mode=OneWay}"
+                                CornerRadius="4" Padding="6,3" BorderThickness="2"
+                                VerticalAlignment="Bottom" HorizontalAlignment="Left"
+                                Margin="0,0,15,0" Cursor="Hand" ToolTip="Select Semicolon mode"
+                                MouseLeftButtonUp="GuidedModeBox_MouseLeftButtonUp"
+                                Canvas.Left="0" Canvas.Top="60">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text=";" Foreground="{Binding ActiveProfile.GuidedHudConfig.Accent, Mode=OneWay}"
+                                           FontFamily="Consolas" FontWeight="Bold" FontSize="20" Margin="0,0,4,0"/>
+                                <TextBlock x:Name="guidedLabel" Text=""
+                                           Style="{StaticResource GuidedHudBufferTextStyle}"/>
+                            </StackPanel>
                         </Border>
 
                         <StackPanel x:Name="guidedHudPanel" Orientation="Vertical" Canvas.Left="80" Canvas.Top="10" Width="310">
@@ -414,13 +493,19 @@
                                 <!-- BOOK -->
                                 <Border Grid.Column="0" BorderBrush="{Binding ActiveProfile.GuidedHudConfig.BorderBrush, Mode=OneWay}" x:Name="bBorder" Tag="B" Cursor="Hand" ToolTip="Select Book mode" MouseLeftButtonUp="GuidedModeBox_MouseLeftButtonUp" CornerRadius="4" Margin="2" Padding="2" BorderThickness="2" Visibility="{Binding Visibility, ElementName=guidedBookBox}">
 
-                                    <TextBlock x:Name="guidedBookBox" Foreground="{Binding ActiveProfile.GuidedHudConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" Visibility="Collapsed" FontWeight="Bold" FontSize="20" VerticalAlignment="Center" TextAlignment="Center"/>
+                                    <TextBlock x:Name="guidedBookBox"
+                                               Style="{StaticResource GuidedHudBufferTextStyle}"
+                                               Foreground="White"
+                                               Visibility="Collapsed"/>
                                 </Border>
 
                                 <!-- CHAPTER -->
                                 <Border Grid.Column="1" BorderBrush="{Binding ActiveProfile.GuidedHudConfig.BorderBrush, Mode=OneWay}" x:Name="cBorder" CornerRadius="4" Tag="C" Cursor="Hand" ToolTip="Select Chapter mode" MouseLeftButtonUp="GuidedModeBox_MouseLeftButtonUp" Margin="2" Padding="2" BorderThickness="2" Visibility="{Binding Visibility, ElementName=guidedChapterBox}">
 
-                                    <TextBlock x:Name="guidedChapterBox" Foreground="{Binding ActiveProfile.GuidedHudConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" Visibility="Collapsed" FontWeight="Bold" FontSize="20" VerticalAlignment="Center" TextAlignment="Center"/>
+                                    <TextBlock x:Name="guidedChapterBox"
+                                               Style="{StaticResource GuidedHudBufferTextStyle}"
+                                               Foreground="White"
+                                               Visibility="Collapsed"/>
                                 </Border>
 
                                 <!-- SEPARATOR -->
@@ -432,7 +517,10 @@
                                 <!-- VERSE -->
                                 <Border Grid.Column="3" BorderBrush="{Binding ActiveProfile.GuidedHudConfig.BorderBrush, Mode=OneWay}" x:Name="vBorder" CornerRadius="4" Margin="2" Tag="V" Cursor="Hand" ToolTip="Select Verse mode" MouseLeftButtonUp="GuidedModeBox_MouseLeftButtonUp" Padding="2" BorderThickness="2" Visibility="{Binding Visibility, ElementName=guidedVerseBox}">
 
-                                    <TextBlock x:Name="guidedVerseBox" Foreground="{Binding ActiveProfile.GuidedHudConfig.Foreground, Mode=OneWay}" FontFamily="Consolas" Visibility="Collapsed" FontWeight="Bold" FontSize="20" VerticalAlignment="Center" TextAlignment="Center"/>
+                                    <TextBlock x:Name="guidedVerseBox"
+                                               Style="{StaticResource GuidedHudBufferTextStyle}"
+                                               Foreground="White"
+                                               Visibility="Collapsed"/>
                                 </Border>
 
                             </Grid>
@@ -494,7 +582,7 @@
                                        FontFamily="Consolas"
                                        FontSize="19"
                                        FontWeight="Bold"/>
-                            <TextBlock Text="NAVIGATIONSHURELY 6.7  /  LIVE DIAGNOSTICS"
+                            <TextBlock Text="NAVIGATIONSHURELY 7.3  /  LIVE DIAGNOSTICS"
                                        Foreground="#FF91A8B8"
                                        FontFamily="Consolas"
                                        FontSize="11"

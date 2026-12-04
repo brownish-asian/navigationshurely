@@ -256,7 +256,7 @@ namespace navigationshurely.terminal
                     _top = 990;
                     _width = 400;
                     _height = 90;
-                    _foreground = Brushes.White;
+                    _foreground = Brushes.Black;
                     _background = ParseBrush("#55071320", nameof(Background));
                     _borderBrush = ParseBrush("#68788C", nameof(BorderBrush));
                     _accent = ParseBrush("#E5B94F", nameof(Accent));
@@ -289,10 +289,19 @@ namespace navigationshurely.terminal
                     break;
 
                 case Controls.GuidedSearchBox:
-                    _foreground = Brushes.Black;
-                    _background = Brushes.Transparent;
-                    _borderBrush = Brushes.Transparent;
-                    _accent = ParseBrush("#E5B94F", nameof(Accent));
+                    // The Guided Search field is a distinct panel above the bottom list.
+                    // Its palette is deliberately muted so it reads as a search surface
+                    // without competing with the verse text or the navigation accents.
+                    _left = 30;
+                    _top = 870;
+                    _width = 350;
+                    _height = 62;
+                    _fontSize = 18;
+                    _textAlignment = System.Windows.TextAlignment.Left;
+                    _foreground = ParseBrush("#FFF3F6FA", nameof(Foreground));
+                    _background = ParseBrush("#D915202B", nameof(Background));
+                    _borderBrush = ParseBrush("#806C8798", nameof(BorderBrush));
+                    _accent = ParseBrush("#FF83AEB5", nameof(Accent));
                     break;
 
                 case Controls.BufferBox:

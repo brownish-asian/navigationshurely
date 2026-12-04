@@ -16,8 +16,8 @@ namespace navigationshurely
             InitializeComponent();
         }
 
-        // Appendix B contains 2,201 aliases. Its visual tree is kept in a
-        // DataTemplate and created only when the user expands the section.
+        // Appendix B is kept in a DataTemplate and created only when the
+        // user expands the section, avoiding a large startup visual tree.
         private void AppendixB_Expanded(object sender, RoutedEventArgs e)
         {
             if (AppendixBContent.Content != null)

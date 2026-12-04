@@ -120,6 +120,7 @@ namespace navigationshurely
         private readonly string currentWindowsUserIdentity;
 
         private AppSettings plumber = null!;
+        private AdminSecurityService adminSecurityService = null!;
         private string backgroundImagePath = "images/dbw59.jpg";
         private Layout layout = Layout.Classic;
 
@@ -159,9 +160,9 @@ namespace navigationshurely
 
         private readonly Dictionary<UIElement, Visibility> visibilityAnimationTargets = new();
 
-        // The guided command label uses a short, isolated transform animation.
-        private int guidedLabelAnimationVersion;
-        private bool guidedLabelAnimationRunning;
+        // The Guided Search panel uses a short, isolated transform animation.
+        private int guidedSearchAnimationVersion;
+        private bool guidedSearchAnimationRunning;
 
         // =========================================================
         // CONSTRUCTION AND LIFECYCLE
@@ -182,6 +183,10 @@ namespace navigationshurely
             SettingsGuy settingsGuy = new SettingsGuy();
             plumber = settingsGuy.loAd();
             plumber.LastMarks ??= new Dictionary<int, VerseReference>();
+            adminSecurityService = new AdminSecurityService(
+                plumber,
+                currentWindowsUserIdentity,
+                PersistSettingsSnapshot);
             verseFontSizeAdjustment = NormalizeVerseFontSizeAdjustment(
                 plumber.LastVerseFontSizeAdjustment);
 
@@ -206,6 +211,14 @@ namespace navigationshurely
                     "Terminal settings",
                     MessageBoxButton.OK,
                     MessageBoxImage.Warning);
+            }
+
+            // Version 7.3 changes the default Guided HUD buffer text to black.
+            // Migrate old default-white values once, while preserving custom palettes.
+            if (plumber.SettingsVersion < 73)
+            {
+                librarian.MigrateGuidedHudTextToBlack();
+                plumber.SettingsVersion = 73;
             }
 
             Profile initialProfile = librarian.CurrentProfile;
@@ -285,6 +298,7 @@ namespace navigationshurely
             layoutEditor.RegisterRegion(Controls.ModeBox, modeBox);
             layoutEditor.RegisterRegion(Controls.VerseBox, verseContainer);
             layoutEditor.RegisterRegion(Controls.GuidedHud, guidedHudRegion);
+            layoutEditor.RegisterRegion(Controls.GuidedSearchBox, searchBorder);
             layoutEditor.RegisterRegion(Controls.RightList, rightListViewport);
             layoutEditor.RegisterRegion(Controls.BottomList, bottomListViewport);
             layoutEditor.RegisterEditSurface(Controls.TitleBox, titleBoxEditSurface);
@@ -448,6 +462,7 @@ namespace navigationshurely
                 lastMeasuredVerseHeight = -1;
                 AdjustVerseFontSize(force: true);
                 InterfaceUpdate(commandWasProcessedByNavigator: false);
+                SetGuidedSearchBoxVisibility();
                 QueueControlSnapshot();
             }
         }
@@ -575,7 +590,8 @@ namespace navigationshurely
             AdminWindow? terminal = activeAdminWindow;
             if (!layoutEditor.IsEnabled &&
                 terminal != null &&
-                terminal.IsVisible)
+                terminal.IsVisible &&
+                terminal.WindowState != WindowState.Minimized)
             {
                 e.Handled = true;
                 terminal.FocusCommandLine();
@@ -643,7 +659,8 @@ namespace navigationshurely
         private void MainWindow_Activated(object? sender, EventArgs e)
         {
             AdminWindow? terminal = activeAdminWindow;
-            if (layoutEditor.IsEnabled || terminal == null)
+            if (layoutEditor.IsEnabled || terminal == null ||
+                terminal.WindowState == WindowState.Minimized)
                 return;
 
             // Defer until the activation event has completed. The terminal may
@@ -773,14 +790,21 @@ namespace navigationshurely
                 string? userSid = identity.User?.Value;
                 if (!string.IsNullOrWhiteSpace(userSid))
                     return userSid;
+
+                // Keep a distinct account name if Windows exposes the name but
+                // not the SID. Prefix it with the local machine to avoid treating
+                // identically named accounts on different machines as one user.
+                if (!string.IsNullOrWhiteSpace(identity.Name))
+                    return $"{Environment.MachineName}\\{identity.Name}";
             }
             catch
             {
-                // WPF runs on Windows. Retain a per-account fallback for
-                // restricted environments where the token SID is unavailable.
+                // Fall through to the machine/user fallback when the token SID
+                // cannot be read. A shared constant here would accidentally
+                // treat every Windows account as the same admin identity.
             }
 
-            return $"{Environment.MachineName}\\{Environment.UserName}";
+            return $"{Environment.MachineName}\\{Environment.UserDomainName}\\{Environment.UserName}";
         }
 
 
@@ -1112,21 +1136,21 @@ namespace navigationshurely
             e.Handled = true;
         }
 
-        private void GuidedLabel_MouseEnter(object sender, MouseEventArgs e)
+        private void GuidedSearchBox_MouseEnter(object sender, MouseEventArgs e)
         {
             if (layout != Layout.Guided ||
                 searchBorder.Visibility != Visibility.Visible ||
-                guidedLabelAnimationRunning)
+                guidedSearchAnimationRunning)
             {
                 return;
             }
 
             // A small upward nudge replays the same easing on hover without
-            // moving the label out of the screen or affecting parser work.
-            AnimateGuidedLabelEntrance(fromScreen: false);
+            // moving the Search panel out of the screen or affecting parsing.
+            AnimateGuidedSearchEntrance(fromScreen: false);
         }
 
-        private void AnimateGuidedLabelEntrance(bool fromScreen)
+        private void AnimateGuidedSearchEntrance(bool fromScreen)
         {
             if (searchBorder.RenderTransform is not TranslateTransform transform)
             {
@@ -1134,8 +1158,8 @@ namespace navigationshurely
                 searchBorder.RenderTransform = transform;
             }
 
-            int version = ++guidedLabelAnimationVersion;
-            guidedLabelAnimationRunning = true;
+            int version = ++guidedSearchAnimationVersion;
+            guidedSearchAnimationRunning = true;
 
             double startOffset = fromScreen
                 ? Math.Max(searchBorder.ActualHeight + 12.0, 44.0)
@@ -1189,14 +1213,14 @@ namespace navigationshurely
 
             slide.Completed += (animationSender, animationArgs) =>
             {
-                if (version != guidedLabelAnimationVersion)
+                if (version != guidedSearchAnimationVersion)
                     return;
 
                 transform.BeginAnimation(TranslateTransform.YProperty, null);
                 transform.Y = 0.0;
                 searchBorder.BeginAnimation(UIElement.OpacityProperty, null);
                 searchBorder.Opacity = 1.0;
-                guidedLabelAnimationRunning = false;
+                guidedSearchAnimationRunning = false;
             };
 
             transform.BeginAnimation(
@@ -1209,11 +1233,18 @@ namespace navigationshurely
                 HandoffBehavior.SnapshotAndReplace);
         }
 
-        private void ResetGuidedLabelAnimation()
+        private void ResetGuidedSearchAnimation()
         {
-            // Invalidates any completion callback still queued by an old run.
-            guidedLabelAnimationVersion++;
-            guidedLabelAnimationRunning = false;
+            // Only stop the custom entrance while it is actually running.
+            // SetAnimatedVisibility also animates Opacity; cancelling that
+            // shared property when no custom animation is active would leave
+            // a partially hidden Search panel stranded on screen.
+            if (!guidedSearchAnimationRunning)
+                return;
+
+            // Invalidates any completion callback still queued by this run.
+            guidedSearchAnimationVersion++;
+            guidedSearchAnimationRunning = false;
 
             if (searchBorder.RenderTransform is TranslateTransform transform)
             {
@@ -1233,12 +1264,18 @@ namespace navigationshurely
             {
                 if (!activeAdminWindow.IsVisible)
                     activeAdminWindow.Show();
+                if (activeAdminWindow.WindowState == WindowState.Minimized)
+                    activeAdminWindow.WindowState = WindowState.Normal;
                 activeAdminWindow.Activate();
                 activeAdminWindow.FocusCommandLine();
                 return;
             }
 
-            AdminWindow adminWindow = new AdminWindow(kingState, librarian, _diagnostics)
+            AdminWindow adminWindow = new AdminWindow(
+                kingState,
+                librarian,
+                adminSecurityService,
+                _diagnostics)
             {
                 Owner = this
             };
@@ -1479,6 +1516,7 @@ namespace navigationshurely
                 "rightListBorder" => control == Controls.RightList,
                 "bufferBoxBorder" => control == Controls.BufferBox,
                 "searchBorder" => control == Controls.GuidedSearchBox,
+                "semicolonCommandBorder" => control == Controls.GuidedHud,
                 "bBorder" or "cBorder" or "vBorder" => control == Controls.GuidedHud,
                 _ => false
             };
@@ -1492,6 +1530,7 @@ namespace navigationshurely
             "rightListBorder" => rightListBorder.IsVisible,
             "bufferBoxBorder" => bufferBoxBorder.IsVisible,
             "searchBorder" => searchBorder.IsVisible,
+            "semicolonCommandBorder" => semicolonCommandBorder.IsVisible,
             "bBorder" => bBorder.IsVisible,
             "cBorder" => cBorder.IsVisible,
             "vBorder" => vBorder.IsVisible,
@@ -1504,6 +1543,7 @@ namespace navigationshurely
             "rightListBorder" => rightListBorder.BorderBrush,
             "bufferBoxBorder" => bufferBoxBorder.BorderBrush,
             "searchBorder" => searchBorder.BorderBrush,
+            "semicolonCommandBorder" => semicolonCommandBorder.BorderBrush,
             "bBorder" => bBorder.BorderBrush,
             "cBorder" => cBorder.BorderBrush,
             "vBorder" => vBorder.BorderBrush,
@@ -1559,28 +1599,45 @@ namespace navigationshurely
                     colour = BrushText(librarian.CurrentProfile.GuidedHudConfig.Accent);
                     reason = $"Guided navigation state {state} activates its mode indicator.";
                 }
-                else if (state == State.Filter && bottomList.Items.Count > 0)
+                else if (state == State.S)
                 {
-                    target = "bottomListBorder";
-                    colour = BrushText(librarian.CurrentProfile.BottomListConfig.Accent);
-                    reason = "Guided Filter state with bottom-list items.";
+                    target = "semicolonCommandBorder";
+                    colour = BrushText(librarian.CurrentProfile.GuidedHudConfig.Accent);
+                    reason = "Guided Semicolon command buffer is active.";
                 }
-                else if (state == State.Choice && inputHandler.SearchResultsAvailable && rightList.Items.Count > 0)
+                else if (state == State.Filter)
+                {
+                    if (searchUiRequestedVisible && inputHandler.SearchResultsAvailable && rightList.Items.Count > 0)
+                    {
+                        target = "rightListBorder";
+                        colour = BrushText(librarian.CurrentProfile.RightListConfig.Accent);
+                        reason = "Guided Filter results are visible immediately after submission.";
+                    }
+                    else if (bottomList.Items.Count > 0)
+                    {
+                        target = "bottomListBorder";
+                        colour = BrushText(librarian.CurrentProfile.BottomListConfig.Accent);
+                        reason = "Guided Filter state with filter options in the bottom list.";
+                    }
+                    else
+                    {
+                        target = "searchBorder";
+                        colour = BrushText(librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
+                        reason = "Guided Filter state highlights the dedicated Search panel.";
+                    }
+                }
+                else if (state == State.Choice && searchUiRequestedVisible &&
+                         inputHandler.SearchResultsAvailable && rightList.Items.Count > 0)
                 {
                     target = "rightListBorder";
                     colour = BrushText(librarian.CurrentProfile.RightListConfig.Accent);
                     reason = "Guided Choice state with available search results.";
                 }
-                else if (state is State.S or State.Query or State.Filter or State.Choice)
+                else if (state is State.Query or State.Choice)
                 {
                     target = "searchBorder";
                     colour = BrushText(librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
-                    reason = state switch
-                    {
-                        State.Filter => "Guided Filter fallback: no bottom-list items, so the search border is accented.",
-                        State.Choice => "Guided Choice fallback: no available results to highlight, so the search border is accented.",
-                        _ => $"Guided search state {state}: default search-border accent."
-                    };
+                    reason = $"Guided Search state {state} highlights the dedicated Search panel.";
                 }
             }
 
@@ -1626,7 +1683,7 @@ namespace navigationshurely
         {
             modeBox.Visibility = Visibility.Collapsed;
             bufferBox.Visibility = Visibility.Collapsed;
-            
+
             hintBoxTwo.Visibility = Visibility.Collapsed;
 
             bookModeIndicator.Visibility = visibility;
@@ -1637,8 +1694,8 @@ namespace navigationshurely
             guidedChapterBox.Visibility = visibility;
             guidedVerseBox.Visibility = visibility;
             semiColonBox.Visibility = visibility;
-            searchBorder.Visibility = visibility;
-            
+            SetGuidedSearchBoxVisibility();
+
             hintBoxOne.Visibility = visibility;
         }
 
@@ -1657,7 +1714,13 @@ namespace navigationshurely
             guidedChapterBox.Visibility = Visibility.Collapsed;
             guidedVerseBox.Visibility = Visibility.Collapsed;
             semiColonBox.Visibility = Visibility.Collapsed;
-            searchBorder.Visibility = Visibility.Collapsed;
+
+            // Invalidate an in-flight guided Search entrance before starting
+            // its hide transition. Otherwise its completion callback could
+            // restore opacity and interrupt the fade-out.
+            ResetGuidedSearchAnimation();
+            SetAnimatedVisibility(searchBorder, Visibility.Collapsed);
+            SetAnimatedVisibility(semicolonCommandBorder, Visibility.Collapsed);
         }
 
         private void SetGlobalUiVisibility(bool visible)
@@ -1692,6 +1755,32 @@ namespace navigationshurely
         // =========================================================
         // SEARCH AND MARK LIST VISIBILITY
         // =========================================================
+
+        private Visibility GetGuidedSearchBoxVisibility()
+        {
+            if (layout != Layout.Guided ||
+                !globalUiVisible ||
+                !searchUiRequestedVisible)
+            {
+                return Visibility.Collapsed;
+            }
+
+            // Honour all three profile visibility states. In particular, a
+            // user-selected Hidden setting should not silently become Visible.
+            return librarian.CurrentProfile.GuidedSearchBoxConfig.Visibility;
+        }
+
+        private void SetGuidedSearchBoxVisibility()
+        {
+            Visibility visibility = GetGuidedSearchBoxVisibility();
+
+            // Stop the custom entrance animation before SetAnimatedVisibility
+            // starts a fade-out. Resetting it afterwards would cancel that fade.
+            if (visibility != Visibility.Visible)
+                ResetGuidedSearchAnimation();
+
+            SetAnimatedVisibility(searchBorder, visibility);
+        }
 
         private void SetSearchUiRequestedVisibility(bool visible)
         {
@@ -1756,6 +1845,7 @@ namespace navigationshurely
                 : Visibility.Collapsed;
 
             ApplyBottomListVisibility();
+            SetGuidedSearchBoxVisibility();
 
             SetAnimatedVisibility(frequencyBox, visibility);
 
@@ -1949,11 +2039,12 @@ namespace navigationshurely
 
         private void ApplyRightListVisibility()
         {
+            State currentState = inputHandler.getState();
             bool showSearchResults =
                 searchUiRequestedVisible &&
-                inputHandler.getState() == State.Choice &&
                 inputHandler.SearchResultsAvailable &&
-                rightList.Items.Count > 0;
+                rightList.Items.Count > 0 &&
+                (layout == Layout.Guided || currentState == State.Choice);
 
             bool showNavigationOptions =
                 optionsVisible &&
@@ -2096,7 +2187,8 @@ namespace navigationshurely
                     SetGuidedModeAppearance(
                         State.B,
                         GetCommandBrush(commandWasProcessedByNavigator, classic: false));
-                    ResetGuidedLabelAnimation();
+                    ResetGuidedSearchAnimation();
+                    SetAnimatedVisibility(semicolonCommandBorder, Visibility.Collapsed);
                     SetAnimatedVisibility(searchBorder, Visibility.Collapsed);
                     break;
 
@@ -2109,7 +2201,8 @@ namespace navigationshurely
                     SetGuidedModeAppearance(
                         State.C,
                         GetCommandBrush(commandWasProcessedByNavigator, classic: false));
-                    ResetGuidedLabelAnimation();
+                    ResetGuidedSearchAnimation();
+                    SetAnimatedVisibility(semicolonCommandBorder, Visibility.Collapsed);
                     SetAnimatedVisibility(searchBorder, Visibility.Collapsed);
                     break;
 
@@ -2122,18 +2215,33 @@ namespace navigationshurely
                     SetGuidedModeAppearance(
                         State.V,
                         GetCommandBrush(commandWasProcessedByNavigator, classic: false));
-                    ResetGuidedLabelAnimation();
+                    ResetGuidedSearchAnimation();
+                    SetAnimatedVisibility(semicolonCommandBorder, Visibility.Collapsed);
                     SetAnimatedVisibility(searchBorder, Visibility.Collapsed);
                     break;
 
                 case State.S:
+                    bsBox.Text = string.Empty;
+                    csBox.Text = string.Empty;
+                    vsBox.Text = string.Empty;
+                    guidedLabel.Text = commandInfo;
+
+                    SetGuidedModeAppearance(
+                        State.S,
+                        GetCommandBrush(commandWasProcessedByNavigator, classic: false));
+                    ResetGuidedSearchAnimation();
+                    SetAnimatedVisibility(searchBorder, Visibility.Collapsed);
+                    SetAnimatedVisibility(
+                        semicolonCommandBorder,
+                        globalUiVisible ? Visibility.Visible : Visibility.Collapsed);
+                    break;
+
                 case State.Choice:
                 case State.Query:
                 case State.Filter:
                     UpdateGuidedSearchInterface(
                         currentState,
-                        commandInfo,
-                        commandWasProcessedByNavigator);
+                        commandInfo);
                     break;
             }
         }
@@ -2149,6 +2257,14 @@ namespace navigationshurely
             searchBorder.SetCurrentValue(
                 Border.BorderBrushProperty,
                 librarian.CurrentProfile.GuidedSearchBoxConfig.BorderBrush);
+            semicolonCommandBorder.SetCurrentValue(
+                Border.BorderBrushProperty,
+                activeState == State.S
+                    ? librarian.CurrentProfile.GuidedHudConfig.Accent
+                    : librarian.CurrentProfile.GuidedHudConfig.BorderBrush);
+            semicolonCommandBorder.SetCurrentValue(
+                Border.BackgroundProperty,
+                activeState == State.S ? activeCommandBrush : normalBackgroundColor);
 
             bookModeIndicator.SetCurrentValue(
                 Border.BackgroundProperty,
@@ -2171,26 +2287,32 @@ namespace navigationshurely
                 activeState == State.V ? activeBorderBrush : normalBorderBrush);
         }
 
-        private void UpdateGuidedSearchInterface(State currentState, string commandInfo, bool commandWasProcessedByNavigator)
+        private void UpdateGuidedSearchInterface(State currentState, string commandInfo)
         {
-            Visibility visibility = globalUiVisible
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+            Visibility visibility = GetGuidedSearchBoxVisibility();
 
             bool wasVisible = searchBorder.Visibility == Visibility.Visible;
-            guidedLabel.Visibility = Visibility.Visible;
+            if (visibility != Visibility.Visible)
+                ResetGuidedSearchAnimation();
+
             SetAnimatedVisibility(searchBorder, visibility);
+            SetAnimatedVisibility(semicolonCommandBorder, Visibility.Collapsed);
 
             if (visibility == Visibility.Visible && !wasVisible)
             {
-                // The label is anchored at the bottom of the HUD. A short
-                // translate/fade brings it up into view only on first entry.
-                AnimateGuidedLabelEntrance(fromScreen: true);
+                // The dedicated Search panel sits above the bottom list and
+                // enters with its own restrained slide/fade animation.
+                AnimateGuidedSearchEntrance(fromScreen: true);
             }
-            else if (visibility != Visibility.Visible)
+
+            string searchDisplay = commandInfo;
+            if (string.IsNullOrWhiteSpace(searchDisplay))
             {
-                ResetGuidedLabelAnimation();
+                searchDisplay = inputHandler.SearchResultsAvailable
+                    ? $"{inputHandler.GetStateText()}  ·  {rightList.Items.Count:N0} results ready"
+                    : inputHandler.GetStateText();
             }
+            guidedSearchText.Text = searchDisplay;
 
             bsBox.Text = string.Empty;
             csBox.Text = string.Empty;
@@ -2210,11 +2332,6 @@ namespace navigationshurely
             vBorder.SetCurrentValue(
                 Border.BorderBrushProperty, normalBorderBrush);
 
-            guidedLabel.Text = commandInfo;
-            guidedLabel.SetCurrentValue(
-                TextBlock.BackgroundProperty,
-                GetCommandBrush(commandWasProcessedByNavigator, classic: true));
-
             rightListBorder.SetCurrentValue(
                 Border.BorderBrushProperty,
                 librarian.CurrentProfile.RightListConfig.BorderBrush);
@@ -2225,6 +2342,11 @@ namespace navigationshurely
                 Border.BorderBrushProperty,
                 librarian.CurrentProfile.GuidedSearchBoxConfig.BorderBrush);
 
+            bool hasVisibleSearchResults =
+                searchUiRequestedVisible &&
+                inputHandler.SearchResultsAvailable &&
+                rightList.Items.Count > 0;
+
             switch (currentState)
             {
                 case State.Filter:
@@ -2234,15 +2356,34 @@ namespace navigationshurely
                             Border.BorderBrushProperty,
                             librarian.CurrentProfile.BottomListConfig.Accent);
                     }
-                    break;
 
-                case State.Choice:
-                    if (inputHandler.SearchResultsAvailable &&
-                        rightList.Items.Count > 0)
+                    if (hasVisibleSearchResults)
                     {
                         rightListBorder.SetCurrentValue(
                             Border.BorderBrushProperty,
                             librarian.CurrentProfile.RightListConfig.Accent);
+                    }
+                    else
+                    {
+                        searchBorder.SetCurrentValue(
+                            Border.BorderBrushProperty,
+                            librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
+                    }
+                    break;
+
+                case State.Choice:
+                case State.Query:
+                    if (hasVisibleSearchResults)
+                    {
+                        rightListBorder.SetCurrentValue(
+                            Border.BorderBrushProperty,
+                            librarian.CurrentProfile.RightListConfig.Accent);
+                    }
+                    else
+                    {
+                        searchBorder.SetCurrentValue(
+                            Border.BorderBrushProperty,
+                            librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
                     }
                     break;
 
