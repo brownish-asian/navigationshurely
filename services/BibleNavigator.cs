@@ -533,13 +533,13 @@ public class BibleNavigator
             0,
             filteringListedVerses.Count - 1);
 
-        if (direction == Direct.Up)
-            amount *= -1;
-
-        int newIndex = Math.Clamp(
-            choiceVerseIndex + amount,
-            0,
-            filteringListedVerses.Count - 1);
+        // Promote before negation/addition: amount can be Int32.MinValue,
+        // for which multiplying by -1 would overflow and wrap the direction.
+        long signedAmount = direction == Direct.Up ? -(long)amount : amount;
+        int newIndex = (int)Math.Clamp(
+            (long)choiceVerseIndex + signedAmount,
+            0L,
+            filteringListedVerses.Count - 1L);
 
         if (newIndex == choiceVerseIndex)
             return;

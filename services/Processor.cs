@@ -682,7 +682,7 @@ namespace navigationshurely.services
             "( o.o )",
             " > ^ <",
             "",
-            "Have a great rest of your day :)" );
+            "Have a great day :)" );
 
         // ----------------------------------------------------
         // LS

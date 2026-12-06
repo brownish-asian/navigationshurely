@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using navigationshurely.models;
 
 namespace navigationshurely.services
 {
@@ -3763,23 +3764,107 @@ namespace navigationshurely.services
         private Dictionary<int, string> _verseToAlias = new();
         private Dictionary<string, List<KeyValuePair<string, int>>> _matchesByPrefix = new(StringComparer.Ordinal);
 
-        public AliasCatalogue(IReadOnlyDictionary<string, int>? savedMappings = null)
+        public AliasCatalogue(AliasOverrides? overrides = null)
         {
-            // A saved map is a complete snapshot, not a patch over the built-in
-            // catalogue. Null means an older settings file has no saved map;
-            // an explicitly empty map remains empty after a user removes aliases.
-            IEnumerable<KeyValuePair<string, int>> source =
-                savedMappings ?? DefaultAliasToVerse;
+            // Start with the source-embedded catalogue on every launch. Apply
+            // tombstones before custom entries so updates can add new defaults
+            // without overwriting the user's explicit edits.
+            _aliasToVerse = new Dictionary<string, int>(
+                DefaultAliasToVerse,
+                StringComparer.Ordinal);
 
-            _aliasToVerse = new Dictionary<string, int>(StringComparer.Ordinal);
-            foreach (KeyValuePair<string, int> pair in source)
+            if (overrides != null)
             {
-                string alias = NormalizeAlias(pair.Key);
-                if (IsValidAlias(alias) && pair.Value > 0)
+                foreach (string? removedAlias in overrides.RemovedDefaultAliases ?? new List<string>())
+                {
+                    string alias = NormalizeAlias(removedAlias ?? string.Empty);
+                    if (IsValidAlias(alias))
+                        _aliasToVerse.Remove(alias);
+                }
+
+                // Apply overrides in ordinal order for deterministic conflict
+                // resolution. A custom mapping wins over a built-in mapping
+                // that already owns the same verse, preserving one-to-one alias
+                // semantics when a future release adds defaults.
+                foreach (KeyValuePair<string, int> pair in
+                    (overrides.CustomMappings ?? new Dictionary<string, int>())
+                        .OrderBy(pair => pair.Key, StringComparer.Ordinal))
+                {
+                    string alias = NormalizeAlias(pair.Key);
+                    if (!IsValidAlias(alias) || pair.Value <= 0)
+                        continue;
+
+                    RemoveAliasForVerse(pair.Value, alias);
                     _aliasToVerse[alias] = pair.Value;
+                }
             }
 
             RebuildIndexes();
+        }
+
+        /// <summary>
+        /// Converts a legacy complete-catalogue snapshot into the compact delta
+        /// format. A supplied empty dictionary intentionally tombstones every
+        /// current built-in alias; a missing legacy property is handled by the
+        /// caller and means "use the defaults".
+        /// </summary>
+        public static AliasOverrides ConvertLegacyMappings(
+            IReadOnlyDictionary<string, int> legacyMappings)
+        {
+            ArgumentNullException.ThrowIfNull(legacyMappings);
+
+            var legacyCatalogue = new AliasCatalogue();
+            legacyCatalogue._aliasToVerse.Clear();
+
+            foreach (KeyValuePair<string, int> pair in legacyMappings)
+            {
+                string alias = NormalizeAlias(pair.Key);
+                if (IsValidAlias(alias) && pair.Value > 0)
+                    legacyCatalogue._aliasToVerse[alias] = pair.Value;
+            }
+
+            // Legacy SetAlias maintained one alias per verse. If a malformed or
+            // hand-edited legacy file contains duplicates, retain the same
+            // deterministic canonical choice used by RebuildIndexes().
+            legacyCatalogue.EnforceCanonicalUniqueness();
+            legacyCatalogue.RebuildIndexes();
+            return legacyCatalogue.ExportOverrides();
+        }
+
+        private void RemoveAliasForVerse(int encodedVerse, string exceptAlias)
+        {
+            // Normally there is only one match. Remove every conflicting key
+            // so even malformed hand-edited override files cannot create
+            // duplicate reverse mappings.
+            string[] conflictingAliases = _aliasToVerse
+                .Where(pair => pair.Value == encodedVerse &&
+                    !string.Equals(pair.Key, exceptAlias, StringComparison.Ordinal))
+                .Select(pair => pair.Key)
+                .ToArray();
+
+            foreach (string conflictingAlias in conflictingAliases)
+                _aliasToVerse.Remove(conflictingAlias);
+        }
+
+        private void EnforceCanonicalUniqueness()
+        {
+            var canonicalByVerse = new Dictionary<int, string>();
+            foreach (KeyValuePair<string, int> pair in _aliasToVerse
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                // Later ordinal aliases replace earlier aliases for the same
+                // verse, matching the existing reverse-index winner.
+                canonicalByVerse[pair.Value] = pair.Key;
+            }
+
+            var canonicalAliases = new HashSet<string>(
+                canonicalByVerse.Values,
+                StringComparer.Ordinal);
+            foreach (string alias in _aliasToVerse.Keys.ToArray())
+            {
+                if (!canonicalAliases.Contains(alias))
+                    _aliasToVerse.Remove(alias);
+            }
         }
 
         public static bool IsValidAlias(string? alias) =>
@@ -3811,8 +3896,13 @@ namespace navigationshurely.services
             if (!IsValidAlias(alias) || encodedVerse <= 0)
                 return false;
 
-            // A verse has one canonical alias. Replacing its alias avoids
-            // duplicate reverse mappings; reusing an alias moves it to the new verse.
+            if (_aliasToVerse.TryGetValue(alias, out int existingVerse) &&
+                existingVerse == encodedVerse)
+                return true;
+
+            // A verse has exactly one canonical alias. Replacing its alias
+            // removes the previous key; reusing an alias moves it to the new
+            // verse. Both sides are therefore kept one-to-one.
             if (_verseToAlias.TryGetValue(encodedVerse, out string? previousAlias) &&
                 !string.Equals(previousAlias, alias, StringComparison.Ordinal))
             {
@@ -3834,8 +3924,59 @@ namespace navigationshurely.services
             return true;
         }
 
-        public Dictionary<string, int> ExportMappings() =>
-            new(_aliasToVerse, StringComparer.Ordinal);
+        /// <summary>
+        /// Exports only the differences from the source-embedded defaults.
+        /// Call this after an actual alias edit, not during ordinary settings
+        /// snapshots, so routine saves never enumerate/serialize 3,694 defaults.
+        /// </summary>
+        public AliasOverrides ExportOverrides(AliasOverrides? previousOverrides = null)
+        {
+            var overrides = new AliasOverrides();
+            var previouslyCustom = new HashSet<string>(
+                (previousOverrides?.CustomMappings ?? new Dictionary<string, int>())
+                    .Keys
+                    .Select(NormalizeAlias),
+                StringComparer.Ordinal);
+
+            foreach (KeyValuePair<string, int> pair in _aliasToVerse
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                // Retain a prior custom assignment even if a newer release's
+                // built-in default happens to converge on the same verse. It
+                // remains an explicit user choice if a later release changes
+                // that default again.
+                if (!DefaultAliasToVerse.TryGetValue(pair.Key, out int defaultVerse) ||
+                    defaultVerse != pair.Value ||
+                    previouslyCustom.Contains(pair.Key))
+                {
+                    overrides.CustomMappings[pair.Key] = pair.Value;
+                }
+            }
+
+            var removedAliases = new HashSet<string>(StringComparer.Ordinal);
+
+            // Keep historical tombstones even if a release temporarily removes
+            // an alias from its embedded catalogue. Otherwise a later release
+            // could accidentally resurrect an alias the user removed.
+            foreach (string? previousRemoval in
+                previousOverrides?.RemovedDefaultAliases ?? new List<string>())
+            {
+                string alias = NormalizeAlias(previousRemoval ?? string.Empty);
+                if (IsValidAlias(alias) && !_aliasToVerse.ContainsKey(alias))
+                    removedAliases.Add(alias);
+            }
+
+            foreach (string defaultAlias in DefaultAliasToVerse.Keys)
+            {
+                if (!_aliasToVerse.ContainsKey(defaultAlias))
+                    removedAliases.Add(defaultAlias);
+            }
+
+            overrides.RemovedDefaultAliases.AddRange(
+                removedAliases.OrderBy(alias => alias, StringComparer.Ordinal));
+
+            return overrides;
+        }
 
         private Dictionary<string, List<KeyValuePair<string, int>>> BuildMatchesByPrefix()
         {

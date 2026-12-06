@@ -4,11 +4,23 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using navigationshurely.terminal;
 using System.Threading.Tasks;
 
 namespace navigationshurely.models
 {
+    /// <summary>
+    /// The user's delta from AliasCatalogue's source-embedded defaults.
+    /// CustomMappings adds aliases or replaces a default alias's verse;
+    /// RemovedDefaultAliases records intentional removals (tombstones).
+    /// </summary>
+    public sealed class AliasOverrides
+    {
+        public Dictionary<string, int> CustomMappings { get; set; } = new(StringComparer.Ordinal);
+        public List<string> RemovedDefaultAliases { get; set; } = new();
+    }
+
     public class AppSettings
     {
         public string LastImageFilePath { get; set; }
@@ -31,8 +43,16 @@ namespace navigationshurely.models
         public bool InstantSearchEnabled { get; set; }
         public bool ScrollWheelNavigationEnabled { get; set; }
 
-        // Null means an older settings file has no saved catalogue yet. An explicitly
-        // empty dictionary is meaningful: the user may have removed every alias.
+        // Compact default-catalogue delta. Built-in aliases remain embedded in
+        // AliasCatalogue and are never written to settings.json.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public AliasOverrides? AliasOverrides { get; set; }
+
+        // Read-only migration input for pre-8.0 settings. SettingsGuy suppresses
+        // this property when writing and clears it only after a successful save.
+        // Null means absent; an explicitly empty dictionary is a meaningful legacy
+        // state in which the user removed every alias.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public Dictionary<string, int>? AliasMappings { get; set; }
 
         // Persist the active profile and the complete virtual terminal filesystem.

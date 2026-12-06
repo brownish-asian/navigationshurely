@@ -188,11 +188,48 @@ namespace navigationshurely
             SettingsGuy settingsGuy = new SettingsGuy();
             plumber = settingsGuy.loAd();
             plumber.LastMarks ??= new Dictionary<int, VerseReference>();
-            // A null alias map identifies a pre-feature settings file and loads
-            // the embedded defaults. An explicitly empty map is preserved as
-            // an intentional user-edited catalogue.
-            _aliasCatalog = new AliasCatalogue(plumber.AliasMappings);
-            plumber.AliasMappings ??= _aliasCatalog.ExportMappings();
+
+            // New settings store only the delta from the aliases embedded in
+            // AliasCatalogue.cs. Convert a legacy 7.9 complete snapshot once;
+            // an explicitly empty legacy map means every built-in was removed.
+            if (plumber.AliasOverrides == null && plumber.AliasMappings != null)
+            {
+                plumber.AliasOverrides = AliasCatalogue.ConvertLegacyMappings(
+                    plumber.AliasMappings);
+                _aliasCatalog = new AliasCatalogue(plumber.AliasOverrides);
+
+                try
+                {
+                    // The save omits the old full dictionary and clears it in
+                    // memory only after the atomic replacement succeeds. A
+                    // failed write leaves the old file migratable next launch.
+                    settingsGuy.saVe(plumber);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"Alias settings migration was deferred: {ex}");
+                }
+            }
+            else
+            {
+                // The compact format is authoritative when both versions are
+                // present (for example, after a hand-edited partial migration).
+                _aliasCatalog = new AliasCatalogue(plumber.AliasOverrides);
+
+                if (plumber.AliasMappings != null)
+                {
+                    try
+                    {
+                        settingsGuy.saVe(plumber);
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"Legacy alias property cleanup was deferred: {ex}");
+                    }
+                }
+            }
             instantSearchEnabled = plumber.InstantSearchEnabled;
             scrollWheelNavigationEnabled = plumber.ScrollWheelNavigationEnabled;
             adminSecurityService = new AdminSecurityService(
@@ -545,6 +582,17 @@ namespace navigationshurely
         }
 
         /// <summary>
+        /// Recomputes the compact alias delta only after a successful user alias
+        /// mutation, then persists the ordinary settings snapshot.
+        /// </summary>
+        private void PersistAliasCatalogueChange()
+        {
+            plumber.AliasOverrides = _aliasCatalog.ExportOverrides(plumber.AliasOverrides);
+            plumber.AliasMappings = null;
+            PersistSettingsSnapshot();
+        }
+
+        /// <summary>
         /// Refreshes and writes the settings snapshot. This is also used at
         /// the moment admin verification succeeds so a crash immediately
         /// afterwards cannot discard the user's one-time verification.
@@ -565,7 +613,6 @@ namespace navigationshurely
             plumber.LastOptionsHint = optionsVisible;
             plumber.InstantSearchEnabled = instantSearchEnabled;
             plumber.ScrollWheelNavigationEnabled = scrollWheelNavigationEnabled;
-            plumber.AliasMappings = _aliasCatalog.ExportMappings();
             plumber.ActiveProfileName = librarian.CurrentProfile.Name;
             plumber.TerminalFileSystem = librarian.ExportFileSystem();
 
@@ -1336,19 +1383,58 @@ namespace navigationshurely
                 reference => _aliasCatalog.FindAlias(reference),
                 (alias, reference) =>
                 {
+                    // Capture both sides of the one-to-one mapping so a failed
+                    // disk save cannot leave the live catalogue changed while
+                    // settings.json still contains the previous state.
+                    AliasOverrides? previousOverrides = plumber.AliasOverrides;
+                    bool aliasPreviouslyExisted =
+                        _aliasCatalog.TryResolve(alias, out int previousAliasVerse);
+                    string? previousTargetAlias = _aliasCatalog.FindAlias(reference);
+
                     if (!_aliasCatalog.SetAlias(alias, reference))
                         throw new InvalidOperationException("The alias could not be saved.");
-                    plumber.AliasMappings = _aliasCatalog.ExportMappings();
-                    PersistSettingsSnapshot();
+
+                    try
+                    {
+                        PersistAliasCatalogueChange();
+                    }
+                    catch
+                    {
+                        _aliasCatalog.RemoveAlias(alias);
+                        if (aliasPreviouslyExisted)
+                            _aliasCatalog.SetAlias(alias, previousAliasVerse);
+                        if (!string.IsNullOrWhiteSpace(previousTargetAlias) &&
+                            !string.Equals(previousTargetAlias, alias, StringComparison.Ordinal))
+                        {
+                            _aliasCatalog.SetAlias(previousTargetAlias, reference);
+                        }
+                        plumber.AliasOverrides = previousOverrides;
+                        throw;
+                    }
+
                     UpdateAliasSuggestions();
                     ApplyRightListVisibility();
                 },
                 alias =>
                 {
-                    if (!_aliasCatalog.RemoveAlias(alias))
+                    AliasOverrides? previousOverrides = plumber.AliasOverrides;
+                    if (!_aliasCatalog.TryResolve(alias, out int previousVerse) ||
+                        !_aliasCatalog.RemoveAlias(alias))
+                    {
                         throw new InvalidOperationException("The alias no longer exists.");
-                    plumber.AliasMappings = _aliasCatalog.ExportMappings();
-                    PersistSettingsSnapshot();
+                    }
+
+                    try
+                    {
+                        PersistAliasCatalogueChange();
+                    }
+                    catch
+                    {
+                        _aliasCatalog.SetAlias(alias, previousVerse);
+                        plumber.AliasOverrides = previousOverrides;
+                        throw;
+                    }
+
                     UpdateAliasSuggestions();
                     ApplyRightListVisibility();
                 });
