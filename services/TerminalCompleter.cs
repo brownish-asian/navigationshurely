@@ -24,6 +24,10 @@ namespace navigationshurely.services
             "passwd",
             "sudo",
             "translate",
+            "neofetch",
+            "instant-search",
+            "scrollwheel",
+            "alias",
 
             "pwd",
             "ls",
@@ -230,6 +234,23 @@ namespace navigationshurely.services
 
             string commandName =
                 currentCommand[0].Value.ToLowerInvariant();
+
+            if ((commandName is "instant-search" or "instantsearch" or "isearch" or
+                 "scrollwheel" or "scroll-wheel" or "wheel") && currentCommand.Count == 1)
+            {
+                return new[] { "on", "off", "activate", "deactivate", "toggle", "status" }
+                    .Where(value => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    .Select(value => FormatCandidate(value, quote))
+                    .ToList();
+            }
+
+            if (commandName == "alias" && currentCommand.Count == 1)
+            {
+                return new[] { "this", "remove" }
+                    .Where(value => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    .Select(value => FormatCandidate(value, quote))
+                    .ToList();
+            }
 
             if (commandName == "translate" && currentCommand.Count == 1)
             {

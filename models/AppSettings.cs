@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -26,6 +26,14 @@ namespace navigationshurely.models
         // same BookId/Chapter/VerseNumber JSON fields, while obsolete Verse text
         // and selection fields are safely ignored during deserialisation.
         public Dictionary<int, VerseReference> LastMarks { get; set; }
+
+        // Runtime navigation features controlled from the admin terminal.
+        public bool InstantSearchEnabled { get; set; }
+        public bool ScrollWheelNavigationEnabled { get; set; }
+
+        // Null means an older settings file has no saved catalogue yet. An explicitly
+        // empty dictionary is meaningful: the user may have removed every alias.
+        public Dictionary<string, int>? AliasMappings { get; set; }
 
         // Persist the active profile and the complete virtual terminal filesystem.
         public string ActiveProfileName { get; set; } = "default_profile";

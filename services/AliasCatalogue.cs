@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -11,7 +11,7 @@ namespace navigationshurely.services
         // Aliases are derived from Ang Dating Biblia (TranslationId = 1) in data/bible.db.
         // Each key is the first letter of the first four words; opening punctuation is ignored.
         // Values encode BookId * 1,000,000 + Chapter * 1,000 + Verse.
-        private static readonly Dictionary<string, int> _aliasToVerse = new()
+        private static readonly Dictionary<string, int> DefaultAliasToVerse = new()
         {
             ["npan"] = 1001001,
             ["aala"] = 1001002,
@@ -3759,19 +3759,83 @@ namespace navigationshurely.services
         };
 
 
-        private readonly Dictionary<int, string> _verseToAlias;
+        private readonly Dictionary<string, int> _aliasToVerse;
+        private Dictionary<int, string> _verseToAlias = new();
+        private Dictionary<string, List<KeyValuePair<string, int>>> _matchesByPrefix = new(StringComparer.Ordinal);
 
-
-        private readonly Dictionary<string, List<KeyValuePair<string, int>>> _matchesByPrefix;
-
-        public AliasCatalogue()
+        public AliasCatalogue(IReadOnlyDictionary<string, int>? savedMappings = null)
         {
-            _verseToAlias = _aliasToVerse.ToDictionary(
-                pair => pair.Value,
-                pair => pair.Key);
+            // A saved map is a complete snapshot, not a patch over the built-in
+            // catalogue. Null means an older settings file has no saved map;
+            // an explicitly empty map remains empty after a user removes aliases.
+            IEnumerable<KeyValuePair<string, int>> source =
+                savedMappings ?? DefaultAliasToVerse;
+
+            _aliasToVerse = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, int> pair in source)
+            {
+                string alias = NormalizeAlias(pair.Key);
+                if (IsValidAlias(alias) && pair.Value > 0)
+                    _aliasToVerse[alias] = pair.Value;
+            }
+
+            RebuildIndexes();
+        }
+
+        public static bool IsValidAlias(string? alias) =>
+            alias != null && alias.Length == 4 &&
+            alias.All(character => character is >= 'a' and <= 'z');
+
+        private static string NormalizeAlias(string alias) =>
+            (alias ?? string.Empty).Trim().ToLowerInvariant();
+
+        private void RebuildIndexes()
+        {
+            _verseToAlias = new Dictionary<int, string>();
+            foreach (KeyValuePair<string, int> pair in _aliasToVerse
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                // Only one canonical alias is retained per verse so the reverse
+                // lookup used by the Semicolon mode remains deterministic.
+                _verseToAlias[pair.Value] = pair.Key;
+            }
 
             _matchesByPrefix = BuildMatchesByPrefix();
         }
+
+        /// <summary>Assigns an alias to a verse, replacing either side of an
+        /// existing one-to-one mapping. Returns false for malformed input.</summary>
+        public bool SetAlias(string alias, int encodedVerse)
+        {
+            alias = NormalizeAlias(alias);
+            if (!IsValidAlias(alias) || encodedVerse <= 0)
+                return false;
+
+            // A verse has one canonical alias. Replacing its alias avoids
+            // duplicate reverse mappings; reusing an alias moves it to the new verse.
+            if (_verseToAlias.TryGetValue(encodedVerse, out string? previousAlias) &&
+                !string.Equals(previousAlias, alias, StringComparison.Ordinal))
+            {
+                _aliasToVerse.Remove(previousAlias);
+            }
+
+            _aliasToVerse[alias] = encodedVerse;
+            RebuildIndexes();
+            return true;
+        }
+
+        public bool RemoveAlias(string alias)
+        {
+            alias = NormalizeAlias(alias);
+            if (!IsValidAlias(alias) || !_aliasToVerse.Remove(alias))
+                return false;
+
+            RebuildIndexes();
+            return true;
+        }
+
+        public Dictionary<string, int> ExportMappings() =>
+            new(_aliasToVerse, StringComparer.Ordinal);
 
         private Dictionary<string, List<KeyValuePair<string, int>>> BuildMatchesByPrefix()
         {
@@ -3805,12 +3869,12 @@ namespace navigationshurely.services
 
         public bool TryResolve(string alias, out int position)
         {
-            return _aliasToVerse.TryGetValue(alias, out position);
+            return _aliasToVerse.TryGetValue(NormalizeAlias(alias), out position);
         }
 
         public bool IsPrefix(string prefix)
         {
-            return _matchesByPrefix.ContainsKey(prefix);
+            return _matchesByPrefix.ContainsKey(NormalizeAlias(prefix));
         }
 
         public string? FindAlias(int encodedVerse)
@@ -3823,6 +3887,7 @@ namespace navigationshurely.services
 
         public IReadOnlyList<KeyValuePair<string, int>> FindMatches(string prefix)
         {
+            prefix = NormalizeAlias(prefix);
             if (_matchesByPrefix.TryGetValue(prefix, out var matches))
                 return matches;
 

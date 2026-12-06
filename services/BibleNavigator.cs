@@ -1,4 +1,4 @@
-using navigationshurely.models;
+﻿using navigationshurely.models;
 using BibleApp.Data;
 using navigationshurely.services;
 using System;
@@ -195,8 +195,26 @@ public class BibleNavigator
                 break;
 
             case Direct.Absolute:
-                GoTo(CurrentVerse.BookId, CurrentVerse.Chapter, command.Quantity);
-                break;
+                {
+                    // Verse-number interpolation is chapter-local: when a user
+                    // requests a verse number that does not exist in this
+                    // translation, land on the nearest real verse in the same
+                    // chapter (ties prefer the lower verse number).
+                    var destination = _database.GetClosestVerseInChapter(
+                        CurrentVerse.BookId,
+                        CurrentVerse.Chapter,
+                        command.Quantity);
+
+                    if (!SetCurrentVerseAt(
+                        destination.BookId,
+                        destination.Chapter,
+                        destination.VerseNumber))
+                    {
+                        throw new InvalidOperationException(
+                            "The current chapter does not contain a usable verse.");
+                    }
+                    break;
+                }
 
             default:
                 throw new ArgumentOutOfRangeException(
@@ -819,60 +837,67 @@ public class BibleNavigator
     {
         List<string> filters = new();
 
-        if (userRequest == null)
-            return filters;
+        // Search mode opens with its filter strip visible, before the first
+        // search has been submitted. The parser's starting draft defaults to
+        // Tagalog, strict ordering and case-insensitive matching.
+        SearchRequest request = userRequest ?? new SearchRequest
+        {
+            TranslationId = 1,
+            SearchMode = SearchMode.StrictOrder,
+            CaseSensitive = false
+        };
 
-        if (userRequest.BookId.HasValue)
+        if (request.BookId.HasValue)
         {
             filters.Add(
                 $"Book: {Verse.GetBookTitle(
-                    userRequest.BookId.Value,
+                    request.BookId.Value,
                     _database.TranslationNumber())}"
             );
         }
 
-        if (userRequest.Chapter.HasValue)
+        if (request.Chapter.HasValue)
         {
             filters.Add(
-                $"Chapter: {userRequest.Chapter.Value}"
+                $"Chapter: {request.Chapter.Value}"
             );
         }
 
-        if (userRequest.Verse.HasValue)
+        if (request.Verse.HasValue)
         {
             filters.Add(
-                $"Verse: {userRequest.Verse.Value}"
+                $"Verse: {request.Verse.Value}"
             );
         }
 
-        if (userRequest.Testament.HasValue)
+        if (request.Testament.HasValue)
         {
             filters.Add(
-                userRequest.Testament.Value == Testament.Old
+                request.Testament.Value == Testament.Old
                     ? "Testament: Old"
                     : "Testament: New"
             );
         }
-        filters.Add(userRequest.UseCurrentTranslation
+        filters.Add(request.UseCurrentTranslation
             ? $"Language: Current ({_database.TranslationName()})"
-            : userRequest.TranslationId switch
+            : request.TranslationId switch
             {
                 1 => "Language: Tagalog",
                 2 => "Language: English",
-                _ => $"Language: {userRequest.TranslationId}"
+                _ => $"Language: {request.TranslationId}"
             });
 
         filters.Add(
-            userRequest.SearchMode switch
+            request.SearchMode switch
             {
                 SearchMode.AnyOrder => "Order: Any",
                 SearchMode.StrictOrder => "Order: Strict",
-                _ => $"Order: {userRequest.SearchMode}"
+                _ => $"Order: {request.SearchMode}"
             }
         );
 
         filters.Add(
-            userRequest.CaseSensitive
+            request.CaseSensitive
             ? "Match-case: True"
             : "Match-case: False"
             );

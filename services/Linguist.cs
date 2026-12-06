@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -420,6 +420,89 @@ namespace navigationshurely.services
         public State getState()
         {
             return state;
+        }
+
+        public string CurrentSearchDraft => wholeQueryWithCommas;
+
+        public bool CanRunSearchImmediately =>
+            (state == State.Query || state == State.Filter || state == State.Choice) &&
+            HasSearchCriteria() && parseState == ParseState.Start && activeFilter == null;
+
+        /// <summary>Marks the current draft as the source of the live result set,
+        /// allowing the normal Query -> Filter -> Choice tab cycle to use it.</summary>
+        public void MarkInstantSearchCompleted()
+        {
+            lastSubmittedSearch = wholeQueryWithCommas;
+            RecordEvent(nameof(MarkInstantSearchCompleted),
+                $"SearchDraft=\"{wholeQueryWithCommas}\"");
+        }
+
+        /// <summary>Removes a visible filter row and returns the parser's normal
+        /// filter-refresh command so MainWindow can update the request model.</summary>
+        public bool RemoveSearchFilter(string filterLabel)
+        {
+            if (state != State.Query && state != State.Filter && state != State.Choice)
+                return false;
+
+            string key = filterLabel.Trim();
+            int fieldIndex = key.StartsWith("Book:", StringComparison.OrdinalIgnoreCase) ? 1 :
+                key.StartsWith("Chapter:", StringComparison.OrdinalIgnoreCase) ? 2 :
+                key.StartsWith("Verse:", StringComparison.OrdinalIgnoreCase) ? 3 :
+                key.StartsWith("Testament:", StringComparison.OrdinalIgnoreCase) ? 4 :
+                key.StartsWith("Language:", StringComparison.OrdinalIgnoreCase) ? 5 :
+                key.StartsWith("Order:", StringComparison.OrdinalIgnoreCase) ? 6 :
+                key.StartsWith("Match-case:", StringComparison.OrdinalIgnoreCase) ? 7 : -1;
+
+            if (fieldIndex < 1)
+                return false;
+
+            string[] parts = wholeQueryWithCommas.Split(',');
+            if (parts.Length != 8)
+                return false;
+
+            // The three always-present filters are switches rather than
+            // removable constraints. Clicking them toggles between their two
+            // supported states; the location/testament filters are removed.
+            switch (fieldIndex)
+            {
+                case 5: // Language: Tagalog -> English -> current translation -> Tagalog
+                    parts[fieldIndex] = parts[fieldIndex] switch
+                    {
+                        "lt" => "le",
+                        "le" => "lc",
+                        _ => "lt"
+                    };
+                    break;
+                case 6: // Order: Strict <-> Any
+                    parts[fieldIndex] = string.Equals(parts[fieldIndex], "oa", StringComparison.OrdinalIgnoreCase)
+                        ? "os"
+                        : "oa";
+                    break;
+                case 7: // Match-case: False <-> True
+                    parts[fieldIndex] = string.Equals(parts[fieldIndex], "mt", StringComparison.OrdinalIgnoreCase)
+                        ? "mf"
+                        : "mt";
+                    break;
+                default:
+                    if (string.IsNullOrEmpty(parts[fieldIndex]))
+                        return false;
+                    parts[fieldIndex] = string.Empty;
+                    break;
+            }
+            wholeQueryWithCommas = string.Join(',', parts);
+            searchQuery = parts[0];
+            // A pointer edit is an edit of the filter panel, so keep keyboard
+            // focus semantics aligned with the panel the user just interacted with.
+            state = State.Filter;
+            parseState = ParseState.Start;
+            commandBuffer = string.Empty;
+            quantifier = 0;
+            activeFilter = null;
+            commandString = string.Empty;
+            validity = EntireCommandStatus.Valid;
+            NotifySearchDraftVisibilityChanged();
+            AFilterWasChanged();
+            return true;
         }
 
         private enum ParseState

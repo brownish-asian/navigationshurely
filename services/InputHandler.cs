@@ -1,4 +1,4 @@
-﻿using navigationshurely.services;
+using navigationshurely.services;
 using System.Collections.Generic;
 using System.Windows.Media;
 using System.Windows.Input;
@@ -44,6 +44,13 @@ namespace navigationshurely.Services
         }
 
         public bool SearchResultsAvailable => _linguist.SearchResultsAvailable;
+        public string CurrentSearchDraft => _linguist.CurrentSearchDraft;
+        public bool CanRunSearchImmediately => _linguist.CanRunSearchImmediately;
+
+        public void MarkInstantSearchCompleted() => _linguist.MarkInstantSearchCompleted();
+
+        public bool RemoveSearchFilter(string filterLabel) =>
+            _linguist.RemoveSearchFilter(filterLabel);
 
         public void SetSearchResultsAvailable(bool available)
         {

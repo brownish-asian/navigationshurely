@@ -1,4 +1,4 @@
-using navigationshurely.data;
+﻿using navigationshurely.data;
 using navigationshurely.services;
 using navigationshurely.models;
 using navigationshurely.terminal;
@@ -63,6 +63,8 @@ namespace navigationshurely
         public event Action? TestModeRequested;
         public event Func<string, string?>? ImagePasteRequested;
         public event Action<string>? SetBackgroundRequested;
+        public event Action<bool>? InstantSearchChanged;
+        public event Action<bool>? ScrollWheelNavigationChanged;
 
         public string DiagnosticsSnapshot() =>
             $"{processor.DiagnosticsSnapshot()}; TranscriptRows={_organiser.Transcript.Count}; " +
@@ -115,6 +117,8 @@ namespace navigationshurely
             processor.AdminSecurityCommandRequested += BeginAdminSecurityCommand;
             processor.ImagePasteRequested += name => ImagePasteRequested?.Invoke(name);
             processor.SetBackgroundRequested += path => SetBackgroundRequested?.Invoke(path);
+            processor.InstantSearchChanged += enabled => InstantSearchChanged?.Invoke(enabled);
+            processor.ScrollWheelNavigationChanged += enabled => ScrollWheelNavigationChanged?.Invoke(enabled);
 
             UpdateCommandLine();
             AdminInputDisplay.Focus();
@@ -127,6 +131,45 @@ namespace navigationshurely
                 _inputHandler.CancelSecretInput(notify: false);
                 ClearPendingSecuritySecrets();
             };
+        }
+
+        /// <summary>
+        /// Loads the persisted feature switches into the terminal command
+        /// processor so `status` and `toggle` reflect the actual application state.
+        /// </summary>
+        public void ConfigureTerminalFeatures(
+            bool instantSearchEnabled,
+            bool scrollWheelNavigationEnabled)
+        {
+            processor.InstantSearchEnabled = instantSearchEnabled;
+            processor.ScrollWheelNavigationEnabled = scrollWheelNavigationEnabled;
+        }
+
+        /// <summary>
+        /// Supplies the Bible-specific operations used by the terminal alias
+        /// command. The terminal owns command parsing and confirmation; MainWindow
+        /// owns the live catalogue and persistence.
+        /// </summary>
+        public void ConfigureBibleAliases(
+            Func<int> currentVerseReferenceProvider,
+            Func<int, string> verseReferenceFormatter,
+            Func<string, int?> aliasReferenceLookup,
+            Func<int, string?> aliasForVerseLookup,
+            Action<string, int> aliasAssignmentHandler,
+            Action<string> aliasRemovalHandler)
+        {
+            processor.CurrentVerseReferenceProvider = currentVerseReferenceProvider
+                ?? throw new ArgumentNullException(nameof(currentVerseReferenceProvider));
+            processor.VerseReferenceFormatter = verseReferenceFormatter
+                ?? throw new ArgumentNullException(nameof(verseReferenceFormatter));
+            processor.AliasReferenceLookup = aliasReferenceLookup
+                ?? throw new ArgumentNullException(nameof(aliasReferenceLookup));
+            processor.AliasForVerseLookup = aliasForVerseLookup
+                ?? throw new ArgumentNullException(nameof(aliasForVerseLookup));
+            processor.AliasAssignmentHandler = aliasAssignmentHandler
+                ?? throw new ArgumentNullException(nameof(aliasAssignmentHandler));
+            processor.AliasRemovalHandler = aliasRemovalHandler
+                ?? throw new ArgumentNullException(nameof(aliasRemovalHandler));
         }
 
         /// <summary>
@@ -1065,6 +1108,19 @@ namespace navigationshurely
             {
                 TerminalScrollViewer.ScrollToEnd();
             }));
+        }
+
+        public void ShowStartupMessage()
+        {
+            _organiser.AddResponse(Processor.GetNeofetchMessage());
+
+            // Let WPF finish rendering the transcript, then show its beginning.
+            Dispatcher.BeginInvoke(
+                DispatcherPriority.ContextIdle,
+                new Action(() =>
+                {
+                    TerminalScrollViewer.ScrollToTop();
+                }));
         }
 
         private bool _exitQueued;

@@ -23,6 +23,18 @@ namespace navigationshurely.services
         public Func<bool>? AdminPrivilegeCheck { get; set; }
         public Func<IReadOnlyList<string>, string>? TranslationCommandHandler { get; set; }
 
+        // Bible-specific delegates are supplied by MainWindow through AdminWindow.
+        // Processor owns terminal syntax and confirmation; the application owns data.
+        public Func<int>? CurrentVerseReferenceProvider { get; set; }
+        public Func<int, string>? VerseReferenceFormatter { get; set; }
+        public Func<string, int?>? AliasReferenceLookup { get; set; }
+        public Func<int, string?>? AliasForVerseLookup { get; set; }
+        public Action<string, int>? AliasAssignmentHandler { get; set; }
+        public Action<string>? AliasRemovalHandler { get; set; }
+
+        public bool InstantSearchEnabled { get; set; }
+        public bool ScrollWheelNavigationEnabled { get; set; }
+
         public DiagnosticsService? Diagnostics
         {
             get => _diagnostics;
@@ -49,6 +61,11 @@ namespace navigationshurely.services
         public event Action<string>? AdminSecurityCommandRequested;
         public event Func<string, string?>? ImagePasteRequested;
         public event Action<string>? SetBackgroundRequested;
+        public event Action<bool>? InstantSearchChanged;
+        public event Action<bool>? ScrollWheelNavigationChanged;
+
+        private sealed record PendingAliasChange(string Alias, int TargetReference, bool IsRemoval);
+        private PendingAliasChange? _pendingAliasChange;
 
         private bool exitRequested;
 
@@ -191,6 +208,11 @@ namespace navigationshurely.services
             if (tokens.Count == 0)
                 return string.Empty;
 
+            // Alias replacement/removal is deliberately a two-step operation.
+            // While a confirmation is pending, only y/yes or n/no is accepted.
+            if (_pendingAliasChange != null)
+                return HandlePendingAliasConfirmation(tokens);
+
             if (tokens[0].Type != TokenType.Word)
                 return "Invalid command.";
 
@@ -241,6 +263,40 @@ namespace navigationshurely.services
                     return args.Count == 0
                         ? "admin"
                         : "whoami: too many arguments.";
+
+                case "neofetch":
+                    return args.Count == 0
+                        ? GetNeofetchMessage()
+                        : "Usage: neofetch";
+
+                case "instant-search":
+                case "instantsearch":
+                case "isearch":
+                    return ExecuteFeatureToggle(
+                        args,
+                        "instant search",
+                        InstantSearchEnabled,
+                        value =>
+                        {
+                            InstantSearchEnabled = value;
+                            InstantSearchChanged?.Invoke(value);
+                        });
+
+                case "scrollwheel":
+                case "scroll-wheel":
+                case "wheel":
+                    return ExecuteFeatureToggle(
+                        args,
+                        "scroll-wheel Bible navigation",
+                        ScrollWheelNavigationEnabled,
+                        value =>
+                        {
+                            ScrollWheelNavigationEnabled = value;
+                            ScrollWheelNavigationChanged?.Invoke(value);
+                        });
+
+                case "alias":
+                    return ExecuteAlias(args);
 
                 case "sudo":
                     if (args.Count != 1 ||
@@ -453,6 +509,180 @@ namespace navigationshurely.services
                     return $"{command}: command not found.";
             }
         }
+
+        private static string ExecuteFeatureToggle(
+            List<string> args,
+            string featureName,
+            bool currentValue,
+            Action<bool> setValue)
+        {
+            if (args.Count == 0 ||
+                (args.Count == 1 && args[0].Equals("status", StringComparison.OrdinalIgnoreCase)))
+            {
+                return $"{featureName}: {(currentValue ? "enabled" : "disabled")}.";
+            }
+
+            if (args.Count != 1)
+                return $"Usage: {featureName switch
+                {
+                    "instant search" => "instant-search",
+                    _ => "scrollwheel"
+                }} on|off|toggle|status";
+
+            bool nextValue;
+            if (args[0].Equals("on", StringComparison.OrdinalIgnoreCase) ||
+                args[0].Equals("enable", StringComparison.OrdinalIgnoreCase) ||
+                args[0].Equals("activate", StringComparison.OrdinalIgnoreCase) ||
+                args[0].Equals("activated", StringComparison.OrdinalIgnoreCase))
+            {
+                nextValue = true;
+            }
+            else if (args[0].Equals("off", StringComparison.OrdinalIgnoreCase) ||
+                     args[0].Equals("disable", StringComparison.OrdinalIgnoreCase) ||
+                     args[0].Equals("deactivate", StringComparison.OrdinalIgnoreCase) ||
+                     args[0].Equals("deactivated", StringComparison.OrdinalIgnoreCase))
+            {
+                nextValue = false;
+            }
+            else if (args[0].Equals("toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                nextValue = !currentValue;
+            }
+            else
+            {
+                return "Expected on/activate, off/deactivate, toggle, or status.";
+            }
+
+            setValue(nextValue);
+            return $"{featureName}: {(nextValue ? "enabled" : "disabled")}.";
+        }
+
+        private string ExecuteAlias(List<string> args)
+        {
+            if (AdminPrivilegeCheck?.Invoke() != true)
+                return "Permission denied: alias changes require verified administrator privilege.";
+
+            if (args.Count == 0)
+                return "Usage: alias this <four-letter-alias> | alias <four-letter-alias> | alias remove <four-letter-alias>";
+
+            if (args[0].Equals("remove", StringComparison.OrdinalIgnoreCase))
+            {
+                if (args.Count != 2)
+                    return "Usage: alias remove <four-letter-alias>";
+
+                string removeAlias = args[1].Trim().ToLowerInvariant();
+                if (!AliasCatalogue.IsValidAlias(removeAlias))
+                    return "alias: the alias must contain exactly four lowercase letters.";
+
+                int? existingReference = AliasReferenceLookup?.Invoke(removeAlias);
+                if (!existingReference.HasValue)
+                    return $"alias: '{removeAlias}' does not exist.";
+
+                _pendingAliasChange = new PendingAliasChange(removeAlias, existingReference.Value, true);
+                // Do not allow a semicolon-chained `y` to answer the prompt in
+                // the same terminal submission.
+                exitRequested = true;
+                return $"Remove alias '{removeAlias}' from {FormatVerseReference(existingReference.Value)}? [y/n]";
+            }
+
+            string alias = args.Count == 2 && args[0].Equals("this", StringComparison.OrdinalIgnoreCase)
+                ? args[1].Trim().ToLowerInvariant()
+                : args.Count == 1
+                    ? args[0].Trim().ToLowerInvariant()
+                    : string.Empty;
+
+            if (!AliasCatalogue.IsValidAlias(alias))
+                return "Usage: alias this <four-letter-alias> (or alias <four-letter-alias>)";
+
+            if (CurrentVerseReferenceProvider == null || AliasAssignmentHandler == null ||
+                AliasReferenceLookup == null || VerseReferenceFormatter == null)
+            {
+                return "alias: Bible alias editing is unavailable in this terminal session.";
+            }
+
+            int targetReference = CurrentVerseReferenceProvider();
+            int? previousReference = AliasReferenceLookup(alias);
+            if (previousReference == targetReference)
+                return $"alias: '{alias}' already points to {FormatVerseReference(targetReference)}.";
+
+            string targetAlias = AliasForVerseLookup?.Invoke(targetReference) ?? string.Empty;
+            _pendingAliasChange = new PendingAliasChange(alias, targetReference, false);
+            // Confirmation must be a separate terminal submission.
+            exitRequested = true;
+
+            string prompt = previousReference.HasValue
+                ? $"Alias '{alias}' currently points to {FormatVerseReference(previousReference.Value)}. Replace it with {FormatVerseReference(targetReference)}?"
+                : $"Add alias '{alias}' for {FormatVerseReference(targetReference)}?";
+
+            if (!string.IsNullOrWhiteSpace(targetAlias) &&
+                !string.Equals(targetAlias, alias, StringComparison.OrdinalIgnoreCase))
+            {
+                prompt += $" This also replaces the current verse's alias '{targetAlias}'.";
+            }
+
+            return prompt + " [y/n]";
+        }
+
+        private string HandlePendingAliasConfirmation(List<Token> tokens)
+        {
+            if (tokens.Count != 1 || tokens[0].Type != TokenType.Word)
+                return "Please answer y or n to confirm the pending alias operation.";
+
+            string answer = tokens[0].Value.ToLowerInvariant();
+            if (answer is "n" or "no")
+            {
+                _pendingAliasChange = null;
+                return "alias: operation cancelled.";
+            }
+
+            if (answer is not ("y" or "yes"))
+                return "Please answer y or n to confirm the pending alias operation.";
+
+            if (AdminPrivilegeCheck?.Invoke() != true)
+            {
+                _pendingAliasChange = null;
+                return "Permission denied: administrator privilege is no longer active.";
+            }
+
+            PendingAliasChange pending = _pendingAliasChange
+                ?? throw new InvalidOperationException("No alias operation is pending.");
+            _pendingAliasChange = null;
+
+            if (pending.IsRemoval)
+            {
+                if (AliasRemovalHandler == null)
+                    return "alias: removal is unavailable in this terminal session.";
+
+                AliasRemovalHandler(pending.Alias);
+                return $"alias: removed '{pending.Alias}'.";
+            }
+
+            if (AliasAssignmentHandler == null)
+                return "alias: assignment is unavailable in this terminal session.";
+
+            AliasAssignmentHandler(pending.Alias, pending.TargetReference);
+            return $"alias: '{pending.Alias}' now points to {FormatVerseReference(pending.TargetReference)}.";
+        }
+
+        private string FormatVerseReference(int encodedReference) =>
+            VerseReferenceFormatter?.Invoke(encodedReference) ?? encodedReference.ToString();
+
+        public static string GetNeofetchMessage() => string.Join(
+            Environment.NewLine,
+            "Welcome to the NavigationShurely Admin Terminal.",
+            "Please note that using this terminal may break the app.",
+            "",
+            "If the app crashes, press Windows Key + R, enter:",
+            "%localappdata%\\navigationshurely",
+            "Then delete settings.json to restore a clean default settings file.",
+            "",
+            "Use / rather than \\ in virtual terminal directory paths.",
+            "",
+            @" /\_/\",
+            "( o.o )",
+            " > ^ <",
+            "",
+            "Have a great rest of your day :)" );
 
         // ----------------------------------------------------
         // LS
@@ -1772,6 +2002,13 @@ namespace navigationshurely.services
                 "Elevated layout editing:\n" +
 "  freemove            Enter interactive layout editing\n\n" +
 
+                "Bible and navigation features:\n" +
+"  instant-search on|off|toggle|status  Search as query text changes\n" +
+"  scrollwheel on|off|toggle|status     Toggle wheel-based Bible navigation\n" +
+"  alias this <code>                   Assign a four-letter alias to the current verse\n" +
+"  alias remove <code>                 Remove an alias after confirmation\n" +
+"  neofetch                            Show terminal safety notes\n\n" +
+
                 "Other:\n" +
                 "  history             Display command history\n" +
                 "  whoami              Display current user\n" +
@@ -1929,6 +2166,17 @@ namespace navigationshurely.services
                     "Configure the revocation password with 'passwd' before handing the admin session to someone else.",
 
                 "clear" => "clear\nClears the terminal transcript without deleting command history.",
+
+                "neofetch" => "neofetch\nDisplays the NavigationShurely terminal warning and settings recovery instructions.",
+
+                "instant-search" or "instantsearch" or "isearch" =>
+                    "instant-search on|off|toggle|status\nSearches the Bible as the search query changes. The setting is saved to application settings.",
+
+                "scrollwheel" or "scroll-wheel" or "wheel" =>
+                    "scrollwheel on|off|toggle|status\nWhen enabled, the mouse wheel navigates books, chapters or verses according to the active navigation mode. List and ScrollViewer scrolling is left alone.",
+
+                "alias" =>
+                    "alias this <four-letter-alias> | alias <four-letter-alias> | alias remove <four-letter-alias>\nAssigns/removes a semicolon-mode alias. Assignment and removal require administrator privilege and y/n confirmation. Changes are persisted.",
 
                 _ => $"No manual entry for '{command}'."
             };

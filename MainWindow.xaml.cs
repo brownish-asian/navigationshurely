@@ -76,7 +76,7 @@ namespace navigationshurely
         private readonly TranslationCommandService translationCommandService;
         private readonly DiagnosticsService _diagnostics;
         private readonly BibleNavigator navigator;
-        private readonly AliasCatalogue _aliasCatalog = new();
+        private readonly AliasCatalogue _aliasCatalog;
 
         private readonly Librarian librarian =
             new Librarian("/home");
@@ -89,6 +89,7 @@ namespace navigationshurely
 
         // The admin terminal remains alive while its visual is hidden for free-move.
         private AdminWindow? activeAdminWindow;
+        private bool suppressAdminTerminalRefocusAfterHelp;
 
         // =========================================================
         // CHAPTER / VERSE COMMAND OPTIONS
@@ -127,6 +128,9 @@ namespace navigationshurely
 
         private bool globalUiVisible = true;
         private bool searchUiRequestedVisible;
+        private bool instantSearchEnabled;
+        private bool scrollWheelNavigationEnabled;
+        private string? _lastInstantSearchDraft;
 
         // Navigation hints are enabled by default to preserve the existing startup behaviour.
         // Search results, search filters and marked verses do not depend on this setting.
@@ -184,6 +188,13 @@ namespace navigationshurely
             SettingsGuy settingsGuy = new SettingsGuy();
             plumber = settingsGuy.loAd();
             plumber.LastMarks ??= new Dictionary<int, VerseReference>();
+            // A null alias map identifies a pre-feature settings file and loads
+            // the embedded defaults. An explicitly empty map is preserved as
+            // an intentional user-edited catalogue.
+            _aliasCatalog = new AliasCatalogue(plumber.AliasMappings);
+            plumber.AliasMappings ??= _aliasCatalog.ExportMappings();
+            instantSearchEnabled = plumber.InstantSearchEnabled;
+            scrollWheelNavigationEnabled = plumber.ScrollWheelNavigationEnabled;
             adminSecurityService = new AdminSecurityService(
                 plumber,
                 currentWindowsUserIdentity,
@@ -365,6 +376,7 @@ namespace navigationshurely
             layout = plumber.LastPreferredLayout;
 
             PreviewKeyDown += MainWindow_PreviewKeyDown;
+            PreviewMouseWheel += MainWindow_PreviewMouseWheel;
             Activated += MainWindow_Activated;
             Loaded += MainWindow_Loaded;
         }
@@ -551,6 +563,9 @@ namespace navigationshurely
             plumber.LastImageFilePath = backgroundImagePath;
             plumber.LastPreferredLayout = layout;
             plumber.LastOptionsHint = optionsVisible;
+            plumber.InstantSearchEnabled = instantSearchEnabled;
+            plumber.ScrollWheelNavigationEnabled = scrollWheelNavigationEnabled;
+            plumber.AliasMappings = _aliasCatalog.ExportMappings();
             plumber.ActiveProfileName = librarian.CurrentProfile.Name;
             plumber.TerminalFileSystem = librarian.ExportFileSystem();
 
@@ -661,6 +676,15 @@ namespace navigationshurely
         /// </summary>
         private void MainWindow_Activated(object? sender, EventArgs e)
         {
+            // Closing the modal Help window is an explicit request to return
+            // keyboard focus to MainWindow, even when an admin terminal instance
+            // happens to remain open in the background.
+            if (suppressAdminTerminalRefocusAfterHelp)
+            {
+                suppressAdminTerminalRefocusAfterHelp = false;
+                return;
+            }
+
             AdminWindow? terminal = activeAdminWindow;
             if (layoutEditor.IsEnabled || terminal == null ||
                 terminal.WindowState == WindowState.Minimized)
@@ -1068,6 +1092,10 @@ namespace navigationshurely
                     navigator.ProcessCommand(command);
                     ApplyNavigationAnimations(command.Mode);
 
+                    // A completed filter token can emit a lightweight request
+                    // refresh command. Follow it with the full live query when
+                    // instant-search is enabled, just as we do for typed query text.
+                    RunInstantSearchIfNeeded();
                     InterfaceUpdate(commandWasProcessedByNavigator: true);
 
                     UpdateVerseDisplay();
@@ -1076,6 +1104,7 @@ namespace navigationshurely
                 }
             }
 
+            RunInstantSearchIfNeeded();
             InterfaceUpdate(commandWasProcessedByNavigator: false);
         }
 
@@ -1265,10 +1294,19 @@ namespace navigationshurely
             // Vim session survive temporarily entering free-move mode.
             if (activeAdminWindow != null)
             {
+                bool isOpening =
+                    !activeAdminWindow.IsVisible ||
+                    activeAdminWindow.WindowState == WindowState.Minimized;
+
                 if (!activeAdminWindow.IsVisible)
                     activeAdminWindow.Show();
+
                 if (activeAdminWindow.WindowState == WindowState.Minimized)
                     activeAdminWindow.WindowState = WindowState.Normal;
+
+                if (isOpening)
+                    activeAdminWindow.ShowStartupMessage();
+
                 activeAdminWindow.Activate();
                 activeAdminWindow.FocusCommandLine();
                 return;
@@ -1286,6 +1324,38 @@ namespace navigationshurely
                 Owner = this
             };
 
+            adminWindow.ConfigureTerminalFeatures(
+                instantSearchEnabled,
+                scrollWheelNavigationEnabled);
+            adminWindow.ConfigureBibleAliases(
+                () => navigator.VerseEncodedNumber(),
+                FormatBibleReference,
+                alias => _aliasCatalog.TryResolve(alias, out int reference)
+                    ? reference
+                    : null,
+                reference => _aliasCatalog.FindAlias(reference),
+                (alias, reference) =>
+                {
+                    if (!_aliasCatalog.SetAlias(alias, reference))
+                        throw new InvalidOperationException("The alias could not be saved.");
+                    plumber.AliasMappings = _aliasCatalog.ExportMappings();
+                    PersistSettingsSnapshot();
+                    UpdateAliasSuggestions();
+                    ApplyRightListVisibility();
+                },
+                alias =>
+                {
+                    if (!_aliasCatalog.RemoveAlias(alias))
+                        throw new InvalidOperationException("The alias no longer exists.");
+                    plumber.AliasMappings = _aliasCatalog.ExportMappings();
+                    PersistSettingsSnapshot();
+                    UpdateAliasSuggestions();
+                    ApplyRightListVisibility();
+                });
+
+            adminWindow.InstantSearchChanged += SetInstantSearchEnabled;
+            adminWindow.ScrollWheelNavigationChanged += SetScrollWheelNavigationEnabled;
+
             activeAdminWindow = adminWindow;
 
             adminWindow.FreeMoveRequested += AdminWindow_FreeMoveRequested;
@@ -1298,9 +1368,125 @@ namespace navigationshurely
             // The terminal is modeless so the owner remains available during
             // free-move. No transparent overlay is placed over the main window.
             adminWindow.Show();
+            adminWindow.ShowStartupMessage();
             adminWindow.FocusCommandLine();
 
             inputHandler.ExitSearchMode();
+        }
+
+        private string FormatBibleReference(int encodedReference)
+        {
+            int bookId = encodedReference / 1_000_000;
+            int chapter = (encodedReference / 1_000) % 1_000;
+            int verseNumber = encodedReference % 1_000;
+            return $"{Verse.GetBookTitle(bookId, _database.TranslationNumber())} {chapter}:{verseNumber}";
+        }
+
+        private void SetInstantSearchEnabled(bool enabled)
+        {
+            instantSearchEnabled = enabled;
+            plumber.InstantSearchEnabled = enabled;
+            _lastInstantSearchDraft = null;
+            PersistSettingsSnapshot();
+
+            if (enabled)
+            {
+                RunInstantSearchIfNeeded();
+                InterfaceUpdate(commandWasProcessedByNavigator: true);
+            }
+        }
+
+        private void SetScrollWheelNavigationEnabled(bool enabled)
+        {
+            scrollWheelNavigationEnabled = enabled;
+            plumber.ScrollWheelNavigationEnabled = enabled;
+            PersistSettingsSnapshot();
+        }
+
+        private void RunInstantSearchIfNeeded()
+        {
+            if (!instantSearchEnabled ||
+                inputHandler.getState() is not (State.Query or State.Filter) ||
+                !inputHandler.CanRunSearchImmediately)
+            {
+                return;
+            }
+
+            string draft = inputHandler.CurrentSearchDraft;
+            if (string.IsNullOrWhiteSpace(draft) ||
+                string.Equals(draft, _lastInstantSearchDraft, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            try
+            {
+                navigator.ProcessCommand(new Command
+                {
+                    Mode = State.Query,
+                    Quantity = 0,
+                    Direction = Direct.Absolute,
+                    SearchText = draft
+                });
+                inputHandler.MarkInstantSearchCompleted();
+                _lastInstantSearchDraft = draft;
+            }
+            catch (Exception ex)
+            {
+                _diagnostics.Record(nameof(MainWindow), "INSTANT SEARCH",
+                    "The live search draft could not be processed.", ex.ToString());
+            }
+        }
+
+        private void MainWindow_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            if (!scrollWheelNavigationEnabled ||
+                layoutEditor.IsEnabled ||
+                kingState.TestControlsVisibility == Visibility.Visible ||
+                IsWithinListOrScrollViewer(e.OriginalSource as DependencyObject))
+            {
+                return;
+            }
+
+            State state = inputHandler.getState();
+            if (state is not (State.B or State.C or State.V))
+                return;
+
+            int steps = Math.Max(1, Math.Abs(e.Delta) / 120);
+            navigator.ProcessCommand(new Command
+            {
+                Mode = state,
+                Direction = e.Delta > 0 ? Direct.Up : Direct.Down,
+                Quantity = steps
+            });
+
+            ApplyNavigationAnimations(state);
+            InterfaceUpdate(commandWasProcessedByNavigator: true);
+            UpdateVerseDisplay();
+            e.Handled = true;
+        }
+
+        private static bool IsWithinListOrScrollViewer(DependencyObject? element)
+        {
+            while (element != null)
+            {
+                if (element is ListBox || element is ScrollViewer)
+                    return true;
+
+                DependencyObject? parent = null;
+                try
+                {
+                    parent = VisualTreeHelper.GetParent(element);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                {
+                    // Non-visual ContentElements are followed through the logical tree.
+                }
+
+                element = parent ?? LogicalTreeHelper.GetParent(element);
+            }
+
+            return false;
         }
 
         private void RefreshAfterAdminTranslationChange()
@@ -1631,23 +1817,17 @@ namespace navigationshurely
                 }
                 else if (state == State.Filter)
                 {
-                    if (searchUiRequestedVisible && inputHandler.SearchResultsAvailable && rightList.Items.Count > 0)
-                    {
-                        target = "rightListBorder";
-                        colour = BrushText(librarian.CurrentProfile.RightListConfig.Accent);
-                        reason = "Guided Filter results are visible immediately after submission.";
-                    }
-                    else if (bottomList.Items.Count > 0)
+                    if (bottomList.Items.Count > 0)
                     {
                         target = "bottomListBorder";
                         colour = BrushText(librarian.CurrentProfile.BottomListConfig.Accent);
-                        reason = "Guided Filter state with filter options in the bottom list.";
+                        reason = "Guided Filter state highlights the filter list.";
                     }
                     else
                     {
                         target = "searchBorder";
                         colour = BrushText(librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
-                        reason = "Guided Filter state highlights the dedicated Search panel.";
+                        reason = "Guided Filter state highlights the Search panel when no filter rows exist.";
                     }
                 }
                 else if (state == State.Choice && searchUiRequestedVisible &&
@@ -1661,7 +1841,9 @@ namespace navigationshurely
                 {
                     target = "searchBorder";
                     colour = BrushText(librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
-                    reason = $"Guided Search state {state} highlights the dedicated Search panel.";
+                    reason = state == State.Query
+                        ? "Guided Query state highlights the query box."
+                        : "Guided Choice state falls back to the query box when no choices exist.";
                 }
             }
 
@@ -1789,9 +1971,10 @@ namespace navigationshurely
                 return Visibility.Collapsed;
             }
 
-            // Honour all three profile visibility states. In particular, a
-            // user-selected Hidden setting should not silently become Visible.
-            return librarian.CurrentProfile.GuidedSearchBoxConfig.Visibility;
+            // Search mode is an active editing workflow: keep its query field
+            // visible alongside the filter list even if this profile normally
+            // hides the Guided search panel.
+            return Visibility.Visible;
         }
 
         private void SetGuidedSearchBoxVisibility()
@@ -1816,6 +1999,8 @@ namespace navigationshurely
 
             if (visible)
             {
+                _lastInstantSearchDraft = null;
+
                 // A previous chapter/verse suggestion list (or an old search)
                 // must never masquerade as this session's search results.
                 inputHandler.SetSearchResultsAvailable(false);
@@ -2380,7 +2565,15 @@ namespace navigationshurely
                             Border.BorderBrushProperty,
                             librarian.CurrentProfile.BottomListConfig.Accent);
                     }
+                    else
+                    {
+                        searchBorder.SetCurrentValue(
+                            Border.BorderBrushProperty,
+                            librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
+                    }
+                    break;
 
+                case State.Choice:
                     if (hasVisibleSearchResults)
                     {
                         rightListBorder.SetCurrentValue(
@@ -2395,20 +2588,12 @@ namespace navigationshurely
                     }
                     break;
 
-                case State.Choice:
                 case State.Query:
-                    if (hasVisibleSearchResults)
-                    {
-                        rightListBorder.SetCurrentValue(
-                            Border.BorderBrushProperty,
-                            librarian.CurrentProfile.RightListConfig.Accent);
-                    }
-                    else
-                    {
-                        searchBorder.SetCurrentValue(
-                            Border.BorderBrushProperty,
-                            librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
-                    }
+                    // Query mode always identifies the query editor, even when
+                    // instant-search results are already being displayed.
+                    searchBorder.SetCurrentValue(
+                        Border.BorderBrushProperty,
+                        librarian.CurrentProfile.GuidedSearchBoxConfig.Accent);
                     break;
 
                 default:
@@ -2820,6 +3005,23 @@ namespace navigationshurely
                 ProcessInputCharacter(clickedEnder.Character);
 
                 e.Handled = true;
+                return;
+            }
+
+            // Clicking a search-filter chip toggles its value or removes the
+            // selected content restriction. This uses the parser's own draft
+            // representation so keyboard and mouse edits stay synchronized.
+            if (item is string filterLabel && searchUiRequestedVisible &&
+                inputHandler.RemoveSearchFilter(filterLabel))
+            {
+                Command? refreshCommand = inputHandler.GetCommand();
+                if (refreshCommand != null)
+                    navigator.ProcessCommand(refreshCommand);
+
+                _lastInstantSearchDraft = null;
+                RunInstantSearchIfNeeded();
+                InterfaceUpdate(commandWasProcessedByNavigator: false);
+                e.Handled = true;
             }
         }
 
@@ -3095,6 +3297,10 @@ namespace navigationshurely
                 // ShowDialog(). ContentRendered marks that first real render.
                 helpWindow.ContentRendered += (_, _) => CloseLoadingSplash();
 
+                // WPF may activate the owner as part of closing a modal dialog,
+                // before ShowDialog() returns. Suppress the resident admin
+                // terminal's normal owner-activation refocus from this point.
+                suppressAdminTerminalRefocusAfterHelp = true;
                 helpWindow.ShowDialog();
             }
             catch (Exception ex)
@@ -3110,6 +3316,42 @@ namespace navigationshurely
             {
                 // Also close the splash if construction/rendering failed.
                 CloseLoadingSplash();
+
+                // ShowDialog normally reactivates its owner. Re-arm the
+                // one-shot guard because the modal-close activation may already
+                // have consumed the first guard before ShowDialog returned.
+                // Then queue the final focus hand-off after the splash dispatcher
+                // has shut down too.
+                suppressAdminTerminalRefocusAfterHelp = true;
+                Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+                {
+                    if (!IsVisible)
+                    {
+                        suppressAdminTerminalRefocusAfterHelp = false;
+                        return;
+                    }
+
+                    if (WindowState == WindowState.Minimized)
+                        WindowState = WindowState.Normal;
+
+                    // Temporarily raising this owner above other windows makes
+                    // the modal-dialog hand-off reliable when another app was
+                    // activated while the Help window was open. Restore the
+                    // user's original Topmost setting immediately afterwards.
+                    bool wasTopmost = Topmost;
+                    Topmost = true;
+                    Activate();
+                    Topmost = wasTopmost;
+                    Focus();
+                    MainCanvas.Focus();
+                    Keyboard.Focus(MainCanvas);
+
+                    // Normally Activated consumes the one-shot flag. Clear it
+                    // as a fallback for the case where the owner was already
+                    // active and WPF did not raise another Activated event.
+                    Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,
+                        new Action(() => suppressAdminTerminalRefocusAfterHelp = false));
+                }));
             }
         }
 
