@@ -1,4 +1,4 @@
-﻿using navigationshurely.models;
+using navigationshurely.models;
 using BibleApp.Data;
 using navigationshurely.services;
 using System;
@@ -69,11 +69,21 @@ public class BibleNavigator
         _database = database;
         _aliasCatalog = aliasCatalog;
 
-        CurrentVerse = _database.GetVerse(
+        Verse? initialVerse = _database.GetVerse(
             defaultBook,
             defaultChapter,
-            defaultVerse)
-            ?? throw new InvalidOperationException("Could not load last verse");
+            defaultVerse);
+
+        // An imported translation may cover only part of the canon. If the
+        // previously saved location is absent, start at its first real verse.
+        if (initialVerse == null)
+        {
+            var first = _database.GetFirstVerseLocation();
+            initialVerse = _database.GetVerse(first.BookId, first.Chapter, first.VerseNumber);
+        }
+
+        CurrentVerse = initialVerse
+            ?? throw new InvalidOperationException("Could not load the first verse of the active translation.");
 
         History = [new VerseKey(
             CurrentVerse.BookId,
@@ -739,6 +749,16 @@ public class BibleNavigator
             return;
         }
 
+        // `lc` is an explicit request to search the currently active display
+        // translation. An empty language field retains the historic Tagalog
+        // default, while `lt` and `le` remain fixed to the two built-ins.
+        if (value == "lc")
+        {
+            request.LanguageSpecified = false;
+            request.UseCurrentTranslation = true;
+            return;
+        }
+
         request.LanguageSpecified = true;
         request.TranslationId = value switch
         {
@@ -833,14 +853,14 @@ public class BibleNavigator
                     : "Testament: New"
             );
         }
-        filters.Add(
-            userRequest.TranslationId switch
+        filters.Add(userRequest.UseCurrentTranslation
+            ? $"Language: Current ({_database.TranslationName()})"
+            : userRequest.TranslationId switch
             {
                 1 => "Language: Tagalog",
                 2 => "Language: English",
                 _ => $"Language: {userRequest.TranslationId}"
-            }
-        );
+            });
 
         filters.Add(
             userRequest.SearchMode switch
@@ -957,18 +977,15 @@ public class BibleNavigator
 
         var destination = chapters[index];
 
-        int maxVerse = _database.GetMaxVerse(
+        var location = _database.GetClosestVerseInChapter(
             destination.BookId,
-            destination.Chapter);
+            destination.Chapter,
+            CurrentVerse.VerseNumber);
 
-        int verse = Math.Min(
-            CurrentVerse.VerseNumber,
-            maxVerse);
-
-        if (!SetCurrentVerseAt(destination.BookId, destination.Chapter, verse))
+        if (!SetCurrentVerseAt(location.BookId, location.Chapter, location.VerseNumber))
         {
             throw new InvalidOperationException(
-                "The destination chapter does not contain the requested verse.");
+                "The destination chapter does not contain a usable verse.");
         }
     }
 
@@ -997,18 +1014,15 @@ public class BibleNavigator
 
         var destination = chapters[index];
 
-        int maxVerse = _database.GetMaxVerse(
+        var location = _database.GetClosestVerseInChapter(
             destination.BookId,
-            destination.Chapter);
+            destination.Chapter,
+            CurrentVerse.VerseNumber);
 
-        int verse = Math.Min(
-            CurrentVerse.VerseNumber,
-            maxVerse);
-
-        if (!SetCurrentVerseAt(destination.BookId, destination.Chapter, verse))
+        if (!SetCurrentVerseAt(location.BookId, location.Chapter, location.VerseNumber))
         {
             throw new InvalidOperationException(
-                "The destination chapter does not contain the requested verse.");
+                "The destination chapter does not contain a usable verse.");
         }
     }
 
@@ -1082,30 +1096,11 @@ public class BibleNavigator
 
     private void GoTo(int bookId, int chapter, int verse)
     {
-        int maxChapter = _database.GetMaxChapter(bookId);
-
-        if (maxChapter == 0)
-            throw new ArgumentException(
-                $"Book {bookId} does not exist.");
-
-        chapter = Math.Clamp(
-            chapter,
-            1,
-            maxChapter);
-
-        int maxVerse = _database.GetMaxVerse(
-            bookId,
-            chapter);
-
-        verse = Math.Clamp(
-            verse,
-            1,
-            maxVerse);
-
-        if (!SetCurrentVerseAt(bookId, chapter, verse))
+        var location = _database.ResolveClosestLocation(bookId, chapter, verse);
+        if (!SetCurrentVerseAt(location.BookId, location.Chapter, location.VerseNumber))
         {
             throw new InvalidOperationException(
-                "The destination verse does not exist in the database.");
+                "The resolved destination verse does not exist in the database.");
         }
     }
 
@@ -1186,24 +1181,15 @@ public class BibleNavigator
 
     private void SetBookPosition(int bookId, int requestedChapter, int requestedVerse)
     {
-        int maxChapter = _database.GetMaxChapter(bookId);
-
-        int chapter = Math.Min(
-            requestedChapter,
-            maxChapter);
-
-        int maxVerse = _database.GetMaxVerse(
+        var location = _database.ResolveClosestLocation(
             bookId,
-            chapter);
+            requestedChapter,
+            requestedVerse);
 
-        int verse = Math.Min(
-            requestedVerse,
-            maxVerse);
-
-        if (!SetCurrentVerseAt(bookId, chapter, verse))
+        if (!SetCurrentVerseAt(location.BookId, location.Chapter, location.VerseNumber))
         {
             throw new InvalidOperationException(
-                "The destination verse does not exist in the database.");
+                "The resolved destination verse does not exist in the database.");
         }
     }
 
@@ -1267,12 +1253,70 @@ public class BibleNavigator
 
     }
 
+    /// <summary>
+    /// Rehydrates the current verse after an administrator changes the active
+    /// translation. Partial translations may not contain the same location, so
+    /// the navigator safely falls back to that translation's first verse.
+    /// Search results are refreshed too, especially for the `lc` filter.
+    /// </summary>
+    public void RefreshCurrentVerseForTranslation()
+    {
+        int book = CurrentVerse.BookId;
+        int chapter = CurrentVerse.Chapter;
+        int verse = CurrentVerse.VerseNumber;
+
+        Verse? refreshed = _database.GetVerse(book, chapter, verse);
+        if (refreshed == null)
+        {
+            var first = _database.GetFirstVerseLocation();
+            refreshed = _database.GetVerse(first.BookId, first.Chapter, first.VerseNumber);
+        }
+
+        CurrentVerse = refreshed ?? throw new InvalidOperationException(
+            "The selected translation does not contain any readable verses.");
+
+        History = [new VerseKey(CurrentVerse.BookId, CurrentVerse.Chapter, CurrentVerse.VerseNumber)];
+        indexVisited = 0;
+
+        foreach (Verse oldVerse in locatedVerses)
+            oldVerse.Selected = false;
+
+        locatedVerses = new List<Verse>();
+        filteringListedVerses = new List<Verse>();
+        choiceVerseIndex = 0;
+
+        if (userRequest != null)
+        {
+            // If an explicitly selected search translation was removed, fall
+            // back to the active translation rather than leaving a broken query.
+            if (userRequest.LanguageSpecified &&
+                !_database.HasTranslation(userRequest.TranslationId))
+            {
+                userRequest.LanguageSpecified = false;
+            }
+
+            AbsoluteSearch(searchQuery);
+        }
+        else
+        {
+            DisplaySearchResults?.Invoke(State.Choice);
+        }
+
+        RecordEvent(nameof(RefreshCurrentVerseForTranslation),
+            $"active={_database.TranslationNumber()}; verse={CurrentVerse.BookId}:{CurrentVerse.Chapter}:{CurrentVerse.VerseNumber}");
+    }
+
     private void TranslationChange()
     {
-        // CurrentVerse already contains both immutable translations. Its Text
-        // and Title properties read the active translation dynamically, so a
-        // language switch does not need another database lookup or wrapper.
+        // ;x remains the dedicated English/Tagalog toggle. VerseData carries
+        // both built-in strings, so no verse-content reload is required here.
         _database.ChangeTranslation();
+
+        // Search results are constrained to coordinates present in the
+        // displayed translation. Refresh that intersection after the toggle,
+        // including when the query explicitly searches `lc` (current language).
+        if (userRequest != null)
+            AbsoluteSearch(searchQuery);
     }
 
     /// <summary>

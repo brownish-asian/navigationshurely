@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
@@ -73,6 +73,7 @@ namespace navigationshurely
 
         private readonly InputHandler inputHandler;
         private readonly BibleDatabase _database;
+        private readonly TranslationCommandService translationCommandService;
         private readonly DiagnosticsService _diagnostics;
         private readonly BibleNavigator navigator;
         private readonly AliasCatalogue _aliasCatalog = new();
@@ -345,6 +346,8 @@ namespace navigationshurely
             inputHandler.AttachDiagnostics(_diagnostics);
             _database = BibleDatabase.Master(plumber.LastTranslationNumber);
             _database.Diagnostics = _diagnostics;
+            translationCommandService = new TranslationCommandService(_database);
+            translationCommandService.ActiveTranslationChanged += RefreshAfterAdminTranslationChange;
             navigator = new BibleNavigator(
                 _database,
                 plumber.LastMarks,
@@ -1275,7 +1278,10 @@ namespace navigationshurely
                 kingState,
                 librarian,
                 adminSecurityService,
-                _diagnostics)
+                _diagnostics,
+                () => IsAdminVerifiedForCurrentUser,
+                args => translationCommandService.Execute(args),
+                (args, progress) => translationCommandService.ExecuteAsync(args, progress))
             {
                 Owner = this
             };
@@ -1295,6 +1301,24 @@ namespace navigationshurely
             adminWindow.FocusCommandLine();
 
             inputHandler.ExitSearchMode();
+        }
+
+        private void RefreshAfterAdminTranslationChange()
+        {
+            navigator.RefreshCurrentVerseForTranslation();
+
+            lastDisplayedBook = -1;
+            lastDisplayedChapter = -1;
+            lastDisplayedVerse = -1;
+            lastDisplayedTranslation = -1;
+            lastGuidedBook = -1;
+            lastGuidedChapter = -1;
+            lastGuidedVerse = -1;
+            lastGuidedTranslation = -1;
+
+            UpdateVerseDisplay(force: true);
+            InterfaceUpdate(commandWasProcessedByNavigator: false);
+            PersistSettingsSnapshot();
         }
 
         private void AdminWindow_TestModeRequested()
@@ -2441,7 +2465,7 @@ namespace navigationshurely
 
             titleBox.Text = currentVerse.ToString();
             verseBox.Text = currentVerse.Text;
-            translationBox.Text = _database.TranslationName();
+            translationBox.Text = _database.TranslationName().ToUpper();
             aliasBox.Text = navigator.AliasForCurrentVerse();
 
             AdjustVerseFontSize(force: true);

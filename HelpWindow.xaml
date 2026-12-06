@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
@@ -9486,6 +9486,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <Border Grid.Row="0" Grid.Column="0" BorderBrush="#555555" BorderThickness="0,0,0,1" Padding="8,8,8,8">
                         <TextBlock Style="{StaticResource TableHeader}" Text="Input"/>
@@ -9505,8 +9506,14 @@
                     <Border Grid.Row="2" Grid.Column="1" BorderBrush="#333333" BorderThickness="0,0,0,1" Padding="8,7,8,7">
                         <TextBlock Style="{StaticResource TableCell}" Text="English search text (Translation ID 2)."/>
                     </Border>
+                    <Border Grid.Row="3" Grid.Column="0" BorderBrush="#333333" BorderThickness="0,0,0,1" Padding="8,7,8,7">
+                        <TextBlock Style="{StaticResource TableCell}" Text="lc"/>
+                    </Border>
+                    <Border Grid.Row="3" Grid.Column="1" BorderBrush="#333333" BorderThickness="0,0,0,1" Padding="8,7,8,7">
+                        <TextBlock Style="{StaticResource TableCell}" Text="Search the currently selected translation, including an imported translation."/>
+                    </Border>
                 </Grid>
-                <TextBlock Style="{StaticResource BodyText}" Text="The language filter selects which language is searched. It does not change the translation currently displayed in the main verse panel. The current filter grammar does not provide a blank/Space command to clear this filter; choose lt or le instead."/>
+                <TextBlock Style="{StaticResource BodyText}" Text="The language filter selects which translation is searched. It does not change the translation currently displayed in the main verse panel. Use lc to follow the active translation; the default search draft remains Tagalog (lt)."/>
                 <TextBlock Style="{StaticResource SubHeader}" Text="Word-order filter — o"/>
                 <Grid Margin="0,0,0,24">
                     <Grid.ColumnDefinitions>
@@ -9567,7 +9574,7 @@
                         <TextBlock Style="{StaticResource TableCell}" Text="Ignore case."/>
                     </Border>
                 </Grid>
-                <TextBlock Style="{StaticResource BodyText}" Text="The current search draft begins with no book, chapter, verse or testament restriction; Tagalog language (lt); Strict order (os); and Ignore case (mf). Language, word-order and match-case filters must be changed to another supported value; the parser does not offer a blank/Space command to clear them."/>
+                <TextBlock Style="{StaticResource BodyText}" Text="The current search draft begins with no book, chapter, verse or testament restriction; Tagalog language (lt); Strict order (os); and Ignore case (mf). Use lc to search the active translation, or lt / le for the built-in Tagalog / English translations."/>
                 <TextBlock Style="{StaticResource SubHeader}" Text="Applying filter changes"/>
                 <TextBlock Style="{StaticResource BodyText}" Text="After completing a filter value, the filter summary is refreshed. Filter changes are not an instruction to navigate to a verse. Press Enter from FILTER mode after all filter tokens are complete to execute the updated search. Enter is ignored while a filter value is only partly entered."/>
                 <TextBlock Style="{StaticResource SectionHeader}" Text="11. CHOICE MODE"/>
@@ -9873,7 +9880,7 @@
                         <TextBlock Style="{StaticResource TableCell}" Text="Search and displayed translation are separate"/>
                     </Border>
                     <Border Grid.Row="5" Grid.Column="1" BorderBrush="#333333" BorderThickness="0,0,0,1" Padding="8,7,8,7">
-                        <TextBlock Style="{StaticResource TableCell}" Text="The l filter changes the text language used by Search; ;x changes the displayed Bible translation."/>
+                        <TextBlock Style="{StaticResource TableCell}" Text="The l filter changes the text language used by Search (lt, le or lc); ;x remains the quick displayed-translation toggle between Tagalog and English."/>
                     </Border>
                     <Border Grid.Row="6" Grid.Column="0" BorderBrush="#333333" BorderThickness="0,0,0,1" Padding="8,7,8,7">
                         <TextBlock Style="{StaticResource TableCell}" Text="History is session-only"/>

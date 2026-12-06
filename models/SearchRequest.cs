@@ -6,6 +6,7 @@ namespace navigationshurely.models
         public string SearchText { get; set; } = "";
 
         public bool LanguageSpecified { get; set; }
+        public bool UseCurrentTranslation { get; set; }
         public bool OrderSpecified { get; set; }
 
         public bool CaseSensitive { get; set; } = false;

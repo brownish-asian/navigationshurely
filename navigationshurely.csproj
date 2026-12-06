@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -6,9 +6,13 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <!-- The original encrypted-database provider and its helper are x64-only. -->
+    <PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- The .NET Framework reader is built separately; do not compile its entry point into the WPF app. -->
+    <Compile Remove="tools\LegacyBibleReader\**\*.cs" />
     <None Remove="data\bible.db" />
     <None Remove="images\dbw02.jpg" />
     <None Remove="images\dbw04.jpg" />
@@ -48,5 +52,34 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
+
+  <!--
+    System.Data.SQLite 1.0.82 is a .NET Framework 4 mixed-mode assembly.
+    Build and run it in an isolated .NET Framework helper process rather than
+    loading it into this .NET 8 WPF process.
+  -->
+  <Target Name="BuildLegacyBibleReader" BeforeTargets="Build">
+    <MSBuild
+      Projects="$(MSBuildProjectDirectory)\tools\LegacyBibleReader\LegacyBibleReader.csproj"
+      Targets="Restore;Build"
+      Properties="Configuration=$(Configuration);Platform=x64" />
+    <ItemGroup>
+      <_LegacyBibleReaderArtifact Include="$(MSBuildProjectDirectory)\tools\LegacyBibleReader\bin\$(Configuration)\net48\**\*" />
+    </ItemGroup>
+    <Copy
+      SourceFiles="@(_LegacyBibleReaderArtifact)"
+      DestinationFiles="@(_LegacyBibleReaderArtifact->'$(OutDir)legacy-reader\%(RecursiveDir)%(Filename)%(Extension)')"
+      SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyLegacyBibleReaderToPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <_LegacyBibleReaderPublishArtifact Include="$(MSBuildProjectDirectory)\tools\LegacyBibleReader\bin\$(Configuration)\net48\**\*" />
+    </ItemGroup>
+    <Copy
+      SourceFiles="@(_LegacyBibleReaderPublishArtifact)"
+      DestinationFiles="@(_LegacyBibleReaderPublishArtifact->'$(PublishDir)legacy-reader\%(RecursiveDir)%(Filename)%(Extension)')"
+      SkipUnchangedFiles="true" />
+  </Target>
 
 </Project>

@@ -1,4 +1,4 @@
-﻿using navigationshurely.models;
+using navigationshurely.models;
 using navigationshurely.terminal;
 using System;
 using System.Collections.Generic;
@@ -17,6 +17,11 @@ namespace navigationshurely.services
         private readonly Func<string> _historyProvider;
         private readonly ShiftManager _shiftManager;
         private DiagnosticsService? _diagnostics;
+
+        // The terminal may be open before the user's saved admin privilege is
+        // verified. Translation operations are re-authorised at execution time.
+        public Func<bool>? AdminPrivilegeCheck { get; set; }
+        public Func<IReadOnlyList<string>, string>? TranslationCommandHandler { get; set; }
 
         public DiagnosticsService? Diagnostics
         {
@@ -260,6 +265,13 @@ namespace navigationshurely.services
                     RecordEvent(nameof(AdminSecurityCommandRequested), "passwd");
                     AdminSecurityCommandRequested?.Invoke("passwd");
                     return string.Empty;
+
+                case "translate":
+                    if (AdminPrivilegeCheck?.Invoke() != true)
+                        return "Permission denied: translate requires verified administrator privilege. Authenticate first.";
+                    if (TranslationCommandHandler == null)
+                        return "Translation management is unavailable in this terminal session.";
+                    return TranslationCommandHandler(args);
 
                 case "freemove":
                     if (args.Count != 0)
@@ -1764,6 +1776,13 @@ namespace navigationshurely.services
                 "  history             Display command history\n" +
                 "  whoami              Display current user\n" +
                 "  passwd              Set/change the hidden revocation password\n" +
+                "  translate list      List installed Bible translations (verified admin only)\n" +
+                "  translate add PATH  Import one Bible database or a legacy Bibles folder\n" +
+                "  translate add-all PATH  Import every .db3 in a legacy app/Bibles folder\n" +
+                "  translate use ID    Select an installed translation\n" +
+                "  translate info ID   Show translation details and coverage\n" +
+                "  translate remove ID Remove an imported translation\n" +
+                "  man translate       Show translation-management help\n" +
                 "  sudo -k             Revoke this account's saved admin access\n" +
                 "  clear               Clear terminal\n" +
                 "  help                Display this manual\n" +
@@ -1791,6 +1810,8 @@ namespace navigationshurely.services
             {
                 "cd" => "cd [directory]\nChanges the current working directory. Without an argument, changes to the active profile.",
 
+                "translate" => TranslationCommandService.HelpTextForManual,
+
                 "ls" => "ls [-la] [path]\nLists directory contents. -a includes hidden items. -l uses long format.",
 
                 "mkdir" => "mkdir [-p] [directory]\nCreates a directory. -p creates missing parent directories.",
@@ -1804,35 +1825,35 @@ namespace navigationshurely.services
                 "touch" => "touch [file]\nCreates an empty text file.",
 
                 "vim" =>
-    "vim [filename]\n" +
-    "Opens an existing file or a new temporary buffer.\n\n" +
-    "Modes:\n" +
-    "  Normal       Navigate and manipulate text.\n" +
-    "  Insert       Insert or remove text.\n" +
-    "  Command      Execute editor commands.\n\n" +
-    "Normal mode:\n" +
-    "  h j k l      Move left, down, up and right.\n" +
-    "  w b e        Word motions.\n" +
-    "  0 ^ $        Line motions.\n" +
-    "  gg G         First and last line.\n" +
-    "  d c y        Delete, change and yank.\n" +
-    "  iw aw        Inner and around word.\n" +
-    "  i I a A      Insert and append.\n" +
-    "  o O          Open a line below or above.\n" +
-    "  x p P        Delete and paste.\n" +
-    "  u Ctrl+R     Undo and redo.\n\n" +
-    "Colon commands:\n" +
-    "  :w           Save.\n" +
-    "  :wq          Save and quit.\n" +
-    "  :q           Quit if there are no unsaved changes.\n" +
-    "  :q!          Quit without saving.",
+                "vim [filename]\n" +
+                "Opens an existing file or a new temporary buffer.\n\n" +
+                "Modes:\n" +
+                "  Normal       Navigate and manipulate text.\n" +
+                "  Insert       Insert or remove text.\n" +
+                "  Command      Execute editor commands.\n\n" +
+                "Normal mode:\n" +
+                "  h j k l      Move left, down, up and right.\n" +
+                "  w b e        Word motions.\n" +
+                "  0 ^ $        Line motions.\n" +
+                "  gg G         First and last line.\n" +
+                "  d c y        Delete, change and yank.\n" +
+                "  iw aw        Inner and around word.\n" +
+                "  i I a A      Insert and append.\n" +
+                "  o O          Open a line below or above.\n" +
+                "  x p P        Delete and paste.\n" +
+                "  u Ctrl+R     Undo and redo.\n\n" +
+                "Colon commands:\n" +
+                "  :w           Save.\n" +
+                "  :wq          Save and quit.\n" +
+                "  :q           Quit if there are no unsaved changes.\n" +
+                "  :q!          Quit without saving.",
 
 
                 "pstn" =>
-    "pstn <control> [--x <left>] [--y <top>]\n" +
-    "Sets the absolute position of a control in the active profile.\n" +
-    "Use --x to set Left and --y to set Top.\n" +
-    "At least one coordinate is required. Unspecified coordinates remain unchanged.",
+                "pstn <control> [--x <left>] [--y <top>]\n" +
+                "Sets the absolute position of a control in the active profile.\n" +
+                "Use --x to set Left and --y to set Top.\n" +
+                "At least one coordinate is required. Unspecified coordinates remain unchanged.",
 
                 "shift" =>
                     "shift <control> [--dx <deltaX>] [--dy <deltaY>]\n" +

@@ -1,9 +1,11 @@
-﻿using navigationshurely.data;
+using navigationshurely.data;
 using navigationshurely.services;
+using navigationshurely.models;
 using navigationshurely.terminal;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
@@ -29,6 +31,8 @@ namespace navigationshurely
         private readonly Tokeniser _tokeniser = new();
         private readonly Processor processor;
         private readonly AdminSecurityService _adminSecurity;
+        private readonly Func<IReadOnlyList<string>, IProgress<string>, Task<string>>? _translationCommandAsyncHandler;
+        private bool _translationImportRunning;
         private VimEditorSession? _vimEditor;
 
         private enum SecurityInputStage
@@ -70,7 +74,10 @@ namespace navigationshurely
             KingState kingState,
             Librarian librarian,
             AdminSecurityService adminSecurity,
-            DiagnosticsService? diagnostics = null)
+            DiagnosticsService? diagnostics = null,
+            Func<bool>? adminPrivilegeCheck = null,
+            Func<IReadOnlyList<string>, string>? translationCommandHandler = null,
+            Func<IReadOnlyList<string>, IProgress<string>, Task<string>>? translationCommandAsyncHandler = null)
         {
             InitializeComponent();
             PreviewKeyDown += AdminWindow_PreviewKeyDown;
@@ -81,6 +88,7 @@ namespace navigationshurely
             TerminalOutput.ItemsSource = _organiser.Transcript;
             this.kingState = kingState;
             this.librarian = librarian;
+            _translationCommandAsyncHandler = translationCommandAsyncHandler;
             DataContext = kingState;
 
             _inputHandler.WorkingDirectoryProvider =
@@ -88,7 +96,9 @@ namespace navigationshurely
 
             processor = new Processor(librarian, _organiser.GetAllCommands)
             {
-                Diagnostics = _diagnostics
+                Diagnostics = _diagnostics,
+                AdminPrivilegeCheck = adminPrivilegeCheck,
+                TranslationCommandHandler = translationCommandHandler
             };
             _tokeniser.Diagnostics = _diagnostics;
 
@@ -701,8 +711,13 @@ namespace navigationshurely
 
         }
 
-        private void SendOffToZsh()
+        private async void SendOffToZsh()
         {
+            // Do not accept another submission while a background import is
+            // using the shared BibleDatabase connection.
+            if (_translationImportRunning)
+                return;
+
             // Secret submissions are deliberately handled before ordinary
             // command processing: do not add them to history, transcript or
             // diagnostics, even when the submitted value is empty.
@@ -725,6 +740,9 @@ namespace navigationshurely
                 $"WorkingDirectory={librarian.WorkingDirectory()}; VimOpen={_vimEditor != null}");
             _organiser.AddCommand(userCommand);
 
+            bool translationImportStarted = false;
+            bool? ownerWasEnabled = null;
+
             try
             {
                 List<Token> command = _tokeniser.ParseToken(userCommand);
@@ -733,12 +751,49 @@ namespace navigationshurely
                     string.Join(Environment.NewLine, command.Select(token =>
                         $"{token.Type} '{token.Value}' @ {token.Position} len={token.Length}")));
 
-                processor.ProcessCommand(command);
+                if (_translationCommandAsyncHandler != null &&
+                    TryGetFolderTranslationArguments(command, out IReadOnlyList<string> translationArgs))
+                {
+                    // Keep the same administrator check as Processor's normal
+                    // translate command path. Do not bypass terminal security.
+                    if (processor.AdminPrivilegeCheck?.Invoke() != true)
+                    {
+                        processor.ProcessCommand(command);
+                        string deniedResponse = processor.Response();
+                        _organiser.AddResponse(deniedResponse);
+                        _diagnostics?.Record(nameof(AdminWindow), "TERMINAL RESPONSE", deniedResponse);
+                    }
+                    else
+                    {
+                        translationImportStarted = true;
+                        _translationImportRunning = true;
+                        AdminInputDisplay.IsEnabled = false;
 
-                string response = processor.Response();
+                        // BibleDatabase uses one shared SQLite connection. Keep
+                        // the owning Bible window from querying it until the
+                        // background import has finished.
+                        ownerWasEnabled = Owner?.IsEnabled ?? true;
+                        if (Owner != null)
+                            Owner.IsEnabled = false;
 
-                _organiser.AddResponse(response);
-                _diagnostics?.Record(nameof(AdminWindow), "TERMINAL RESPONSE", response);
+                        var progress = new Progress<string>(message =>
+                        {
+                            _organiser.AddResponse(message);
+                            ScrollTerminalToBottom();
+                        });
+
+                        string response = await _translationCommandAsyncHandler(translationArgs, progress);
+                        _organiser.AddResponse(response);
+                        _diagnostics?.Record(nameof(AdminWindow), "TERMINAL RESPONSE", response);
+                    }
+                }
+                else
+                {
+                    processor.ProcessCommand(command);
+                    string response = processor.Response();
+                    _organiser.AddResponse(response);
+                    _diagnostics?.Record(nameof(AdminWindow), "TERMINAL RESPONSE", response);
+                }
 
                 if (_inputHandler.IsSecretInputMode)
                 {
@@ -752,6 +807,17 @@ namespace navigationshurely
                 _diagnostics?.Record(nameof(AdminWindow), "ERROR", "Terminal command failed.", ex.ToString());
                 _organiser.AddResponse($"Error: {ex.Message}");
             }
+            finally
+            {
+                if (translationImportStarted)
+                {
+                    if (Owner != null && ownerWasEnabled.HasValue)
+                        Owner.IsEnabled = ownerWasEnabled.Value;
+
+                    AdminInputDisplay.IsEnabled = true;
+                    _translationImportRunning = false;
+                }
+            }
 
             _inputHandler.Clear();
             UpdateCommandLine();
@@ -763,6 +829,52 @@ namespace navigationshurely
                     "Input cleaned and transcript updated.",
                     $"TranscriptRows={_organiser.Transcript.Count}; HistoryEntries={_organiser.History.Count}; {librarian.DiagnosticsSnapshot()}");
             }
+        }
+
+        /// <summary>
+        /// Detects a simple folder-import command so it can use the live,
+        /// asynchronous progress path. Other terminal commands still go
+        /// through Processor unchanged.
+        /// </summary>
+        private static bool TryGetFolderTranslationArguments(
+            IReadOnlyList<Token> tokens,
+            out IReadOnlyList<string> translationArgs)
+        {
+            translationArgs = Array.Empty<string>();
+
+            List<Token> meaningfulTokens = tokens
+                .Where(token => token.Type != TokenType.EndOfInput)
+                .ToList();
+
+            // Only a single, plain translate folder command is handled here.
+            // Commands with semicolons or redirection retain normal Processor
+            // semantics rather than being partially intercepted.
+            if (meaningfulTokens.Count != 3 ||
+                meaningfulTokens[0].Type != TokenType.Word ||
+                meaningfulTokens[1].Type != TokenType.Word ||
+                meaningfulTokens[2].Type is not (TokenType.Word or TokenType.String) ||
+                !meaningfulTokens[0].Value.Equals("translate", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string subcommand = meaningfulTokens[1].Value;
+            string sourcePath = meaningfulTokens[2].Value;
+
+            bool isAddAll = subcommand.Equals("add-all", StringComparison.OrdinalIgnoreCase) ||
+                subcommand.Equals("addall", StringComparison.OrdinalIgnoreCase) ||
+                subcommand.Equals("import-all", StringComparison.OrdinalIgnoreCase);
+
+            bool isAddFolder =
+                (subcommand.Equals("add", StringComparison.OrdinalIgnoreCase) ||
+                 subcommand.Equals("import", StringComparison.OrdinalIgnoreCase)) &&
+                Directory.Exists(sourcePath);
+
+            if (!isAddAll && !isAddFolder)
+                return false;
+
+            translationArgs = new[] { subcommand, sourcePath };
+            return true;
         }
 
         private void BeginAdminSecurityCommand(string operation)

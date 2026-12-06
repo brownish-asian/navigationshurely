@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -1109,7 +1109,7 @@ namespace navigationshurely.services
                                     return NotValid();
                                 }
                             case 'l':
-                                if (k == 'e' || k == 't')
+                                if (k == 'e' || k == 't' || k == 'c')
                                 {
                                     AddFilter(activeFilter.ToString(), k.ToString(), false);
                                     validity = EntireCommandStatus.Valid;

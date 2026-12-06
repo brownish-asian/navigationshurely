@@ -12,6 +12,8 @@ namespace navigationshurely.models
         public event PropertyChangedEventHandler? PropertyChanged;
 
         private bool _selected;
+        private IReadOnlyDictionary<int, string> _translationTexts =
+            new Dictionary<int, string>();
 
         public Verse() { }
 
@@ -23,6 +25,7 @@ namespace navigationshurely.models
             VerseNumber = data.VerseNumber;
             TagalogText = data.TagalogText;
             EnglishText = data.EnglishText;
+            _translationTexts = data.TranslationTexts;
         }
 
         public bool Selected
@@ -55,10 +58,14 @@ namespace navigationshurely.models
             {
                 BibleDatabase database = BibleDatabase.Master();
 
-                if (database.TranslationNumber() == 1)
-                    return TagalogText;
+                int activeTranslation = database.TranslationNumber();
+                if (_translationTexts.TryGetValue(activeTranslation, out string? text))
+                    return text;
 
-                return EnglishText;
+                // Keep compatibility with lightweight Verse instances and older
+                // data objects that only carry the original bilingual fields.
+                return activeTranslation == 1 ? TagalogText :
+                    activeTranslation == 2 ? EnglishText : string.Empty;
             }
         }
 
@@ -163,8 +170,11 @@ namespace navigationshurely.models
                         return "HINDI KILALANG AKLAT";
                 }
             }
-            else if (translationId == 2)
+            else
             {
+                // Additional translations do not necessarily ship a separate
+                // localized book-name catalogue. English names are the stable
+                // fallback so navigation remains readable for imported versions.
                 switch (bookId)
                 {
                     case 1: return "GENESIS";
@@ -238,10 +248,6 @@ namespace navigationshurely.models
                     default:
                         return "don't know the book bro";
                 }
-            }
-            else
-            {
-                return "don't know the translation";
             }
         }
     }

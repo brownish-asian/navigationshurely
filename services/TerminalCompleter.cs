@@ -1,4 +1,4 @@
-﻿using navigationshurely.models;
+using navigationshurely.models;
 using navigationshurely.terminal;
 using System;
 using System.Collections.Generic;
@@ -23,6 +23,7 @@ namespace navigationshurely.services
             "whoami",
             "passwd",
             "sudo",
+            "translate",
 
             "pwd",
             "ls",
@@ -229,6 +230,14 @@ namespace navigationshurely.services
 
             string commandName =
                 currentCommand[0].Value.ToLowerInvariant();
+
+            if (commandName == "translate" && currentCommand.Count == 1)
+            {
+                return new[] { "list", "add", "add-all", "use", "info", "remove", "help" }
+                    .Where(value => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    .Select(value => FormatCandidate(value, quote))
+                    .ToList();
+            }
 
             if (commandName == "design" && currentCommand.Count == 1)
             {
