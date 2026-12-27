@@ -43,6 +43,10 @@ public class BibleDatabase
     private long _cacheHits;
     private long _cacheMisses;
     private readonly Queue<string> _recentOperations = new();
+    private readonly Dictionary<int, string> _translationNameCache = new();
+    private readonly Dictionary<int, string> _translationDisplayNameCache = new();
+    private HashSet<int>? _knownTranslationIds;
+    private BibleSearchIndex? _searchIndex;
 
     public DiagnosticsService? Diagnostics { get; set; }
 
@@ -163,10 +167,14 @@ public class BibleDatabase
         }
 
         SqliteConnection replacement = OpenConnection(userPath);
+        _searchIndex?.Dispose();
+        _searchIndex = null;
         _connection.Dispose();
         _connection = replacement;
         _databasePath = userPath;
-        RecordOperation("PersistentDatabaseCreated", userPath);
+        InvalidateTranslationMetadata();
+        if (Diagnostics?.IsCollecting == true)
+            RecordOperation("PersistentDatabaseCreated", userPath);
     }
 
     /// <summary>Reads only already-maintained database state; it performs no SQL.</summary>
@@ -187,19 +195,46 @@ public class BibleDatabase
 
     private void RecordOperation(string operation, string details)
     {
+        // This queue is diagnostic history, not application state. Avoid
+        // timestamp formatting and string retention when diagnostics are off.
+        if (Diagnostics?.IsCollecting != true)
+            return;
+
         string record = $"{DateTime.Now:HH:mm:ss.fff} {operation}: {details}";
         _recentOperations.Enqueue(record);
         while (_recentOperations.Count > 24)
             _recentOperations.Dequeue();
-        Diagnostics?.Record(nameof(BibleDatabase), "DATABASE", operation, details);
+        Diagnostics.Record(nameof(BibleDatabase), "DATABASE", operation, details);
     }
 
     public string TranslationName()
     {
+        if (_translationNameCache.TryGetValue(translationNumber, out string? cached))
+            return cached;
+
         using var command = _connection.CreateCommand();
         command.CommandText = "SELECT Name FROM Translations WHERE Id = $id LIMIT 1;";
         command.Parameters.AddWithValue("$id", translationNumber);
-        return command.ExecuteScalar()?.ToString() ?? "UNKNOWN TRANSLATION";
+        string name = command.ExecuteScalar()?.ToString() ?? "UNKNOWN TRANSLATION";
+        _translationNameCache[translationNumber] = name;
+        return name;
+    }
+
+    public string TranslationDisplayName()
+    {
+        if (_translationDisplayNameCache.TryGetValue(translationNumber, out string? cached))
+            return cached;
+
+        string displayName = TranslationName().ToUpper();
+        _translationDisplayNameCache[translationNumber] = displayName;
+        return displayName;
+    }
+
+    private void InvalidateTranslationMetadata()
+    {
+        _knownTranslationIds = null;
+        _translationNameCache.Clear();
+        _translationDisplayNameCache.Clear();
     }
 
     public int TranslationNumber()
@@ -214,7 +249,8 @@ public class BibleDatabase
         int oldTranslation = translationNumber;
         translationNumber = translationNumber == 1 ? 2 : 1;
         InvalidateChapterCatalog();
-        RecordOperation("ChangeTranslation", $"{oldTranslation} -> {translationNumber} ({TranslationName()})");
+        if (Diagnostics?.IsCollecting == true)
+            RecordOperation("ChangeTranslation", $"{oldTranslation} -> {translationNumber} ({TranslationName()})");
     }
 
     public void UseTranslation(int translationId)
@@ -231,15 +267,23 @@ public class BibleDatabase
         translationNumber = translationId;
         InvalidateChapterCatalog();
         ClearVerseCache();
-        RecordOperation("UseTranslation", $"{oldTranslation} -> {translationNumber} ({TranslationName()})");
+        if (Diagnostics?.IsCollecting == true)
+            RecordOperation("UseTranslation", $"{oldTranslation} -> {translationNumber} ({TranslationName()})");
     }
 
     public bool HasTranslation(int translationId)
     {
-        using var command = _connection.CreateCommand();
-        command.CommandText = "SELECT 1 FROM Translations WHERE Id = $id LIMIT 1;";
-        command.Parameters.AddWithValue("$id", translationId);
-        return command.ExecuteScalar() != null;
+        if (_knownTranslationIds == null)
+        {
+            _knownTranslationIds = new HashSet<int>();
+            using var command = _connection.CreateCommand();
+            command.CommandText = "SELECT Id FROM Translations;";
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+                _knownTranslationIds.Add(reader.GetInt32(0));
+        }
+
+        return _knownTranslationIds.Contains(translationId);
     }
 
     public bool IsBuiltInTranslation(int translationId) =>
@@ -309,23 +353,26 @@ public class BibleDatabase
 
     public Verse? GetVerse(int bookId, int chapter, int verseNumber)
     {
+        bool collectDiagnostics = Diagnostics?.IsCollecting == true;
         try
         {
-            bool cacheHit = _verseCache.ContainsKey(new VerseKey(bookId, chapter, verseNumber));
-            VerseData? data = GetVerseData(bookId, chapter, verseNumber);
-            RecordOperation("GetVerse", $"{bookId}:{chapter}:{verseNumber}; cache={(cacheHit ? "hit" : "miss")}; found={data != null}");
+            VerseData? data = GetVerseData(bookId, chapter, verseNumber, out bool cacheHit);
+            if (collectDiagnostics)
+                RecordOperation("GetVerse", $"{bookId}:{chapter}:{verseNumber}; cache={(cacheHit ? "hit" : "miss")}; found={data != null}");
             return data == null ? null : new Verse(data);
         }
         catch (Exception ex)
         {
-            RecordOperation("GetVerseError", $"{bookId}:{chapter}:{verseNumber}; {ex}");
+            if (collectDiagnostics)
+                RecordOperation("GetVerseError", $"{bookId}:{chapter}:{verseNumber}; {ex}");
             throw;
         }
     }
 
-    private VerseData? GetVerseData(int bookId, int chapter, int verseNumber)
+    private VerseData? GetVerseData(int bookId, int chapter, int verseNumber, out bool cacheHit)
     {
         var key = new VerseKey(bookId, chapter, verseNumber);
+        cacheHit = false;
 
         if (_verseCache.TryGetValue(key, out LinkedListNode<VerseCacheEntry>? cached) &&
             cached != null &&
@@ -334,6 +381,7 @@ public class BibleDatabase
             _verseCacheLru.Remove(cached);
             _verseCacheLru.AddFirst(cached);
             _cacheHits++;
+            cacheHit = true;
             return cached.Value.Data;
         }
 
@@ -346,7 +394,8 @@ public class BibleDatabase
         }
 
         _cacheMisses++;
-        RecordOperation("VerseCacheMiss", $"{bookId}:{chapter}:{verseNumber}; translation={translationNumber}");
+        if (Diagnostics?.IsCollecting == true)
+            RecordOperation("VerseCacheMiss", $"{bookId}:{chapter}:{verseNumber}; translation={translationNumber}");
 
         using var command = _connection.CreateCommand();
         command.CommandText = """
@@ -588,7 +637,10 @@ public class BibleDatabase
 
         InvalidateChapterCatalog();
         ClearVerseCache();
-        RecordOperation("ImportTranslation", $"id={translationId}; name={name}; language={language}; verses={verseCount}; books={books.Count}; chapters={chapters.Count}; format={sourceFormat}");
+        InvalidateTranslationMetadata();
+        _searchIndex?.Invalidate();
+        if (Diagnostics?.IsCollecting == true)
+            RecordOperation("ImportTranslation", $"id={translationId}; name={name}; language={language}; verses={verseCount}; books={books.Count}; chapters={chapters.Count}; format={sourceFormat}");
         return (translationId, verseCount, books.Count, chapters.Count);
     }
 
@@ -624,7 +676,10 @@ public class BibleDatabase
 
         InvalidateChapterCatalog();
         ClearVerseCache();
-        RecordOperation("RemoveTranslation", $"id={translationId}; active={translationNumber}");
+        InvalidateTranslationMetadata();
+        _searchIndex?.Invalidate();
+        if (Diagnostics?.IsCollecting == true)
+            RecordOperation("RemoveTranslation", $"id={translationId}; active={translationNumber}");
     }
 
     public (int BookId, int Chapter, int VerseNumber) GetFirstVerseLocation()
@@ -847,7 +902,8 @@ public class BibleDatabase
             return;
         }
 
-        RecordOperation("LoadChapterCatalogue", $"translation={translationNumber}");
+        if (Diagnostics?.IsCollecting == true)
+            RecordOperation("LoadChapterCatalogue", $"translation={translationNumber}");
         try
         {
             var chapterCatalog = new List<ChapterInfo>(1200);
@@ -935,11 +991,13 @@ public class BibleDatabase
             _maxChapters = maxChapters;
             _totalVerseCount = verseLocations.Count;
             _catalogTranslationNumber = translationNumber;
-            RecordOperation("ChapterCatalogueLoaded", $"chapters={_chapterCatalog.Count}; books={_bookIds.Count}; verses={_totalVerseCount}");
+            if (Diagnostics?.IsCollecting == true)
+                RecordOperation("ChapterCatalogueLoaded", $"chapters={_chapterCatalog.Count}; books={_bookIds.Count}; verses={_totalVerseCount}");
         }
         catch (Exception ex)
         {
-            RecordOperation("ChapterCatalogueError", ex.ToString());
+            if (Diagnostics?.IsCollecting == true)
+                RecordOperation("ChapterCatalogueError", ex.ToString());
             throw;
         }
     }
@@ -1191,10 +1249,55 @@ public class BibleDatabase
         }
     }
 
+    private bool TrySearchIndexed(
+        SearchRequest request,
+        string[] words,
+        int searchTranslationId,
+        out List<Verse>? results)
+    {
+        results = null;
+        if (request.SearchMode is not (SearchMode.AnyOrder or SearchMode.StrictOrder))
+            return false;
+
+        _searchIndex ??= new BibleSearchIndex(_connection, _databasePath);
+
+        if (!_searchIndex.TrySearch(request, words, searchTranslationId, out List<SearchIndexHit> hits))
+            return false;
+
+        // Searches may use another translation's wording, but every returned
+        // coordinate must still exist in the translation currently displayed.
+        // The active translation's ordinal dictionary already represents this
+        // exact set of available verse locations.
+        if (searchTranslationId != translationNumber)
+            EnsureChapterCatalog();
+
+        var indexedResults = new List<Verse>(hits.Count);
+        foreach (SearchIndexHit hit in hits)
+        {
+            if (searchTranslationId != translationNumber &&
+                !_verseOrdinals!.ContainsKey(new VerseKey(hit.BookId, hit.Chapter, hit.VerseNumber)))
+            {
+                continue;
+            }
+
+            if (request.SearchMode == SearchMode.StrictOrder &&
+                !WordsAppearInOrder(hit.Text ?? string.Empty, words, request.CaseSensitive))
+            {
+                continue;
+            }
+
+            indexedResults.Add(CreateSearchLocation(hit.BookId, hit.Chapter, hit.VerseNumber));
+        }
+
+        results = indexedResults!;
+        return true;
+    }
+
     public List<Verse> Search(SearchRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        RecordOperation("Search", $"text=\"{request.SearchText}\"; translation={request.TranslationId}; mode={request.SearchMode}; book={request.BookId}; chapter={request.Chapter}; verse={request.Verse}");
+        if (Diagnostics?.IsCollecting == true)
+            RecordOperation("Search", $"text=\"{request.SearchText}\"; translation={request.TranslationId}; mode={request.SearchMode}; book={request.BookId}; chapter={request.Chapter}; verse={request.Verse}");
 
         try
         {
@@ -1205,18 +1308,32 @@ public class BibleDatabase
 
             int searchTranslationId = GetSearchTranslationId(request);
 
-            List<Verse> results = request.SearchMode switch
+            List<Verse> results;
+            if (TrySearchIndexed(request, words, searchTranslationId, out List<Verse>? indexedResults))
             {
-                SearchMode.AnyOrder => SearchAnyOrder(request, words, searchTranslationId),
-                SearchMode.StrictOrder => SearchStrictOrder(request, words, searchTranslationId),
-                _ => throw new ArgumentException("Invalid search mode.", nameof(request))
-            };
-            RecordOperation("SearchCompleted", $"results={results.Count}; translation={searchTranslationId}");
+                results = indexedResults!;
+            }
+            else
+            {
+                // Trigram indexes cannot accelerate one- or two-character
+                // substrings. Keep the original SQL path for those terms and
+                // as a safe fallback if the local FTS sidecar is unavailable.
+                results = request.SearchMode switch
+                {
+                    SearchMode.AnyOrder => SearchAnyOrder(request, words, searchTranslationId),
+                    SearchMode.StrictOrder => SearchStrictOrder(request, words, searchTranslationId),
+                    _ => throw new ArgumentException("Invalid search mode.", nameof(request))
+                };
+            }
+
+            if (Diagnostics?.IsCollecting == true)
+                RecordOperation("SearchCompleted", $"results={results.Count}; translation={searchTranslationId}");
             return results;
         }
         catch (Exception ex)
         {
-            RecordOperation("SearchError", ex.ToString());
+            if (Diagnostics?.IsCollecting == true)
+                RecordOperation("SearchError", ex.ToString());
             throw;
         }
     }

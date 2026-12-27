@@ -39,6 +39,7 @@ namespace navigationshurely.services
         // session has actually produced at least one result.
         private bool searchResultsAvailable;
         private readonly AliasCatalogue _aliasCatalog;
+        private readonly Dictionary<string, List<KeyValuePair<string, int>>> _bookAliasSuggestionCache = new(StringComparer.Ordinal);
 
         public DiagnosticsService? Diagnostics { get; set; }
 
@@ -224,6 +225,15 @@ namespace navigationshurely.services
         };
 
 
+        private static readonly List<KeyValuePair<char, int>> _movementOptionsAtStart =
+            Quantifiers.Where(pair => pair.Value > 0)
+                .Concat(FastQuantifiers)
+                .OrderBy(pair => pair.Value)
+                .ToList();
+
+        private static readonly List<KeyValuePair<char, int>> _movementOptionsWhileEnteringQuantity =
+            Quantifiers.OrderBy(pair => pair.Value).ToList();
+
         private static readonly Dictionary<string, int> BCommands = new()
         {
             ["ge"] = 1, //genesis
@@ -363,36 +373,28 @@ namespace navigationshurely.services
 
         public List<KeyValuePair<string, int>> GetBookAliasSuggestions(string prefix)
         {
-            // An empty prefix intentionally matches every book.
-            return BCommands
-                .Where(pair => pair.Key.StartsWith(
-                    prefix,
-                    StringComparison.Ordinal))
+            // Prefixes are finite and the alias catalogue is immutable during
+            // a session, so build each suggestion set once and reuse it.
+            if (_bookAliasSuggestionCache.TryGetValue(prefix, out List<KeyValuePair<string, int>>? cached))
+                return cached;
+
+            List<KeyValuePair<string, int>> suggestions = BCommands
+                .Where(pair => pair.Key.StartsWith(prefix, StringComparison.Ordinal))
                 .OrderBy(pair => pair.Value)
                 .ToList();
+
+            _bookAliasSuggestionCache[prefix] = suggestions;
+            return suggestions;
         }
 
         public List<KeyValuePair<char, int>> GetMovementQuantifierOptions()
         {
-            // Zero is excluded because the current movement parser treats
-            // a zero quantity as its default movement of one.
-            IEnumerable<KeyValuePair<char, int>> options;
-
-            // Fast quantifiers are only recognised when a new quantity
-            // is being entered, not halfway through an existing number.
-            if (parseState == ParseState.Start)
-            {
-                options = Quantifiers
-                    .Where(pair => pair.Value > 0);
-                options = options.Concat(FastQuantifiers);
-            }
-            else
-            {
-                options = Quantifiers.ToList();
-            }
-            return options
-                .OrderBy(pair => pair.Value)
-                .ToList();
+            // Both option sets are immutable after static initialisation.
+            // Return the shared collection rather than filtering, sorting and
+            // allocating a replacement list on every B/C/V presentation update.
+            return parseState == ParseState.Start
+                ? _movementOptionsAtStart
+                : _movementOptionsWhileEnteringQuantity;
         }
 
         public string ModeString()
@@ -433,8 +435,9 @@ namespace navigationshurely.services
         public void MarkInstantSearchCompleted()
         {
             lastSubmittedSearch = wholeQueryWithCommas;
-            RecordEvent(nameof(MarkInstantSearchCompleted),
-                $"SearchDraft=\"{wholeQueryWithCommas}\"");
+            if (Diagnostics?.IsCollecting == true)
+                RecordEvent(nameof(MarkInstantSearchCompleted),
+                    $"SearchDraft=\"{wholeQueryWithCommas}\"");
         }
 
         /// <summary>Removes a visible filter row and returns the parser's normal
@@ -1648,16 +1651,29 @@ namespace navigationshurely.services
 
         private void SyncQueryIntoSearchDraft()
         {
-            string[] filterParts = wholeQueryWithCommas.Split(',');
-            if (filterParts.Length != 8)
+            // The query is always the first field. Preserve the remaining seven
+            // fields verbatim instead of allocating an eight-element array and
+            // joining it again on every search keystroke.
+            int firstComma = wholeQueryWithCommas.IndexOf(',');
+            if (firstComma < 0 || CountCommas(wholeQueryWithCommas) != 7)
             {
                 throw new InvalidOperationException(
                     "The search draft must contain exactly eight fields.");
             }
 
-            filterParts[0] = searchQuery;
-            wholeQueryWithCommas = string.Join(',', filterParts);
+            wholeQueryWithCommas = string.Concat(searchQuery.AsSpan(), wholeQueryWithCommas.AsSpan(firstComma));
             NotifySearchDraftVisibilityChanged();
+        }
+
+        private static int CountCommas(string value)
+        {
+            int count = 0;
+            foreach (char character in value)
+            {
+                if (character == ',')
+                    count++;
+            }
+            return count;
         }
 
         private void NotifySearchDraftVisibilityChanged()
@@ -1673,7 +1689,8 @@ namespace navigationshurely.services
                 StringComparison.Ordinal);
 
             bool enterVisible = canSubmitFromCurrentState && hasUnsubmittedChanges;
-            RecordEvent(nameof(PressEnterVisibilityChanged), $"visible={enterVisible}");
+            if (Diagnostics?.IsCollecting == true)
+                RecordEvent(nameof(PressEnterVisibilityChanged), $"visible={enterVisible}");
             PressEnterVisibilityChanged?.Invoke(enterVisible);
         }
 
@@ -1749,11 +1766,23 @@ namespace navigationshurely.services
 
         private bool HasSearchCriteria()
         {
-            string[] parts = wholeQueryWithCommas.Split(',');
+            // Phrase plus book/chapter/verse/testament are the first five
+            // fields. Scan them directly without allocating a split array.
+            int checkedFields = 0;
+            foreach (char character in wholeQueryWithCommas)
+            {
+                if (character == ',')
+                {
+                    if (++checkedFields == 5)
+                        break;
+                }
+                else if (!char.IsWhiteSpace(character))
+                {
+                    return true;
+                }
+            }
 
-            // Phrase plus book/chapter/verse/testament are the fields that
-            // actually identify content. Language/order/case alone do not.
-            return parts.Take(5).Any(part => !string.IsNullOrWhiteSpace(part));
+            return false;
         }
 
         private void FoundTheSearchedVerse()

@@ -11,6 +11,7 @@ namespace navigationshurely.terminal
         public event PropertyChangedEventHandler? PropertyChanged;
 
         private readonly HashSet<DesignElement> _observedDesigns = new();
+        private IReadOnlyList<AnimationRule>? _cachedAnimationRules;
         private string _backgroundImagePath = string.Empty;
 
         /// <summary>The background selected for this profile, including imported images.</summary>
@@ -68,7 +69,10 @@ namespace navigationshurely.terminal
         public Config TerminalConfig => GetControlConfig(Controls.Terminal);
 
         public IReadOnlyList<DesignElement> Designs => Children.OfType<DesignElement>().ToList();
-        public IReadOnlyList<AnimationRule> AnimationRules => Children.OfType<AnimationRule>().ToList();
+        public IReadOnlyList<AnimationRule> AnimationRules =>
+            _cachedAnimationRules ??= Children.OfType<AnimationRule>().ToArray();
+
+        private void InvalidateAnimationRuleCache() => _cachedAnimationRules = null;
 
         public DesignElement? FindDesign(string name) => Children
             .OfType<DesignElement>()
@@ -89,6 +93,9 @@ namespace navigationshurely.terminal
             bool alreadyContained = Children.Contains(item);
             base.AddData(item);
 
+            if (!alreadyContained && item is AnimationRule)
+                InvalidateAnimationRuleCache();
+
             if (!alreadyContained && item is DesignElement design)
             {
                 ObserveDesign(design);
@@ -103,6 +110,8 @@ namespace navigationshurely.terminal
                 designToRemove.PropertyChanged -= Design_PropertyChanged;
 
             bool removed = base.RemoveData(item);
+            if (removed && item is AnimationRule)
+                InvalidateAnimationRuleCache();
             if (removed && isDesign)
                 OnPropertyChanged(null);
             return removed;
@@ -171,6 +180,7 @@ namespace navigationshurely.terminal
                 base.RemoveData(child);
             }
             _observedDesigns.Clear();
+            InvalidateAnimationRuleCache();
 
             CreateDefaultConfigurations();
 

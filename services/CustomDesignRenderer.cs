@@ -25,6 +25,8 @@ namespace navigationshurely.services
         private Profile? _activeProfile;
         private readonly Dictionary<string, FrameworkElement> _rendered =
             new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<FrameworkElement> _renderedSet =
+            new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<string, BitmapSource> _imageCache =
             new(StringComparer.OrdinalIgnoreCase);
 
@@ -36,13 +38,16 @@ namespace navigationshurely.services
         public FrameworkElement? Find(string name) =>
             _rendered.TryGetValue(name, out FrameworkElement? element) ? element : null;
 
-        public IReadOnlyCollection<FrameworkElement> RenderedElements => _rendered.Values.ToList();
+        public IReadOnlyCollection<FrameworkElement> RenderedElements => _rendered.Values;
 
         public bool IsWithinCustomDesign(DependencyObject? candidate)
         {
+            if (_renderedSet.Count == 0)
+                return false;
+
             while (candidate != null)
             {
-                if (_rendered.Values.Any(element => ReferenceEquals(element, candidate)))
+                if (candidate is FrameworkElement element && _renderedSet.Contains(element))
                     return true;
 
                 candidate = candidate is Visual or Visual3D
@@ -61,6 +66,7 @@ namespace navigationshurely.services
             foreach (FrameworkElement oldElement in _rendered.Values)
                 _canvas.Children.Remove(oldElement);
             _rendered.Clear();
+            _renderedSet.Clear();
             _imageCache.Clear();
 
             foreach (DesignElement design in profile.Designs.OrderBy(item => item.ZIndex))
@@ -74,6 +80,7 @@ namespace navigationshurely.services
                 Panel.SetZIndex(visual, design.ZIndex);
                 _canvas.Children.Add(visual);
                 _rendered[design.Name] = visual;
+                _renderedSet.Add(visual);
             }
         }
 

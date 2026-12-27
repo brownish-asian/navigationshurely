@@ -24,6 +24,16 @@ public class BibleNavigator
 
     private readonly BibleDatabase _database;
     private readonly record struct VerseKey(int BookId, int Chapter, int VerseNumber);
+    private readonly record struct SearchFilterCacheKey(
+        int ActiveTranslationId,
+        int? BookId,
+        int? Chapter,
+        int? Verse,
+        Testament? Testament,
+        bool UseCurrentTranslation,
+        int TranslationId,
+        SearchMode SearchMode,
+        bool CaseSensitive);
 
     // History stores locations, not full bilingual Verse objects. The active
     // CurrentVerse remains a separate UI wrapper with its own selection state.
@@ -36,6 +46,9 @@ public class BibleNavigator
     private List<Verse> filteringListedVerses = new();
     private int choiceVerseIndex = 0;
     private SearchRequest? userRequest;
+    private SearchFilterCacheKey? _searchFilterCacheKey;
+    private List<string>? _cachedSearchFilters;
+    private Verse? _selectedSearchVerse;
     private bool isGlobalUiVisible;
     private string searchQuery = string.Empty;
     private string searchPortion = string.Empty;
@@ -287,7 +300,8 @@ public class BibleNavigator
             return;
 
         userRequest = ParseSearch(search);
-        RecordEvent(nameof(FiltersHaveChanged), $"Search request: {userRequest?.SearchText}");
+        if (Diagnostics?.IsCollecting == true)
+            RecordEvent(nameof(FiltersHaveChanged), $"Search request: {userRequest?.SearchText}");
         FiltersHaveChanged?.Invoke();
 
         if (command.Quantity == 0)
@@ -384,9 +398,11 @@ public class BibleNavigator
                 {
                     searchPortion = command.SearchText;
                     UpdateFilteredVerses();
-                    RecordEvent(nameof(DisplaySearchResults), $"mode={command.Mode}; filtered={filteringListedVerses.Count}");
+                    if (Diagnostics?.IsCollecting == true)
+                        RecordEvent(nameof(DisplaySearchResults), $"mode={command.Mode}; filtered={filteringListedVerses.Count}");
                     DisplaySearchResults?.Invoke(command.Mode);
-                    RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
+                    if (Diagnostics?.IsCollecting == true)
+                        RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
                     UserScrolledSomewhere?.Invoke();
                 }
                 break;
@@ -483,9 +499,9 @@ public class BibleNavigator
 
     private void AbsoluteSearch(string? search)
     {
-        // Deselect any previously displayed results before replacing them.
-        foreach (Verse oldVerse in locatedVerses)
-            oldVerse.Selected = false;
+        // Only the currently selected row carries selection state; clear that
+        // one object instead of walking the entire previous result set.
+        SetSelectedSearchVerse(null);
 
         locatedVerses = _database.Search(userRequest) ?? new List<Verse>();
         if (Diagnostics?.IsCollecting == true)
@@ -499,11 +515,13 @@ public class BibleNavigator
         choiceVerseIndex = 0;
 
         if (filteringListedVerses.Count > 0)
-            filteringListedVerses[0].Selected = true;
+            SetSelectedSearchVerse(filteringListedVerses[0]);
 
-        RecordEvent(nameof(DisplaySearchResults), $"mode={State.Choice}; results={locatedVerses.Count}");
+        if (Diagnostics?.IsCollecting == true)
+            RecordEvent(nameof(DisplaySearchResults), $"mode={State.Choice}; results={locatedVerses.Count}");
         DisplaySearchResults?.Invoke(State.Choice);
-        RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
+        if (Diagnostics?.IsCollecting == true)
+            RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
         UserScrolledSomewhere?.Invoke();
     }
 
@@ -544,10 +562,10 @@ public class BibleNavigator
         if (newIndex == choiceVerseIndex)
             return;
 
-        filteringListedVerses[choiceVerseIndex].Selected = false;
         choiceVerseIndex = newIndex;
-        filteringListedVerses[choiceVerseIndex].Selected = true;
-        RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
+        SetSelectedSearchVerse(filteringListedVerses[choiceVerseIndex]);
+        if (Diagnostics?.IsCollecting == true)
+            RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
         UserScrolledSomewhere?.Invoke();
     }
 
@@ -561,12 +579,12 @@ public class BibleNavigator
             0,
             filteringListedVerses.Count - 1);
 
-        filteringListedVerses[choiceVerseIndex].Selected = false;
         choiceVerseIndex = isItLast
             ? filteringListedVerses.Count - 1
             : 0;
-        filteringListedVerses[choiceVerseIndex].Selected = true;
-        RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
+        SetSelectedSearchVerse(filteringListedVerses[choiceVerseIndex]);
+        if (Diagnostics?.IsCollecting == true)
+            RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
         UserScrolledSomewhere?.Invoke();
     }
 
@@ -581,16 +599,23 @@ public class BibleNavigator
                 .ToList();
 
         choiceVerseIndex = 0;
+        SetSelectedSearchVerse(
+            filteringListedVerses.Count > 0
+                ? filteringListedVerses[0]
+                : null);
+    }
 
-        foreach (Verse verse in locatedVerses)
-        {
-            verse.Selected = false;
-        }
+    private void SetSelectedSearchVerse(Verse? verse)
+    {
+        if (ReferenceEquals(_selectedSearchVerse, verse))
+            return;
 
-        if (filteringListedVerses.Count > 0)
-        {
-            filteringListedVerses[0].Selected = true;
-        }
+        if (_selectedSearchVerse != null)
+            _selectedSearchVerse.Selected = false;
+
+        _selectedSearchVerse = verse;
+        if (_selectedSearchVerse != null)
+            _selectedSearchVerse.Selected = true;
     }
 
     public List<Verse> LocatedVerses()
@@ -835,8 +860,6 @@ public class BibleNavigator
 
     public List<string> GetActiveSearchFilters()
     {
-        List<string> filters = new();
-
         // Search mode opens with its filter strip visible, before the first
         // search has been submitted. The parser's starting draft defaults to
         // Tagalog, strict ordering and case-insensitive matching.
@@ -846,6 +869,23 @@ public class BibleNavigator
             SearchMode = SearchMode.StrictOrder,
             CaseSensitive = false
         };
+
+        int activeTranslationId = _database.TranslationNumber();
+        var cacheKey = new SearchFilterCacheKey(
+            activeTranslationId,
+            request.BookId,
+            request.Chapter,
+            request.Verse,
+            request.Testament,
+            request.UseCurrentTranslation,
+            request.TranslationId,
+            request.SearchMode,
+            request.CaseSensitive);
+
+        if (_searchFilterCacheKey == cacheKey && _cachedSearchFilters != null)
+            return _cachedSearchFilters;
+
+        List<string> filters = new(7);
 
         if (request.BookId.HasValue)
         {
@@ -901,6 +941,9 @@ public class BibleNavigator
             ? "Match-case: True"
             : "Match-case: False"
             );
+
+        _searchFilterCacheKey = cacheKey;
+        _cachedSearchFilters = filters;
         return filters;
     }
 
@@ -1303,8 +1346,7 @@ public class BibleNavigator
         History = [new VerseKey(CurrentVerse.BookId, CurrentVerse.Chapter, CurrentVerse.VerseNumber)];
         indexVisited = 0;
 
-        foreach (Verse oldVerse in locatedVerses)
-            oldVerse.Selected = false;
+        SetSelectedSearchVerse(null);
 
         locatedVerses = new List<Verse>();
         filteringListedVerses = new List<Verse>();

@@ -169,6 +169,14 @@ namespace navigationshurely
         private int guidedSearchAnimationVersion;
         private bool guidedSearchAnimationRunning;
 
+        // Suggestion models are immutable presentation data. Reuse them while
+        // the same prefix/parser option set is active instead of replacing the
+        // ListView source and rebuilding item containers on every keystroke.
+        private readonly Dictionary<(string Prefix, int TranslationId), List<BookAliasSuggestionItem>> _bookSuggestionCache = new();
+        private readonly Dictionary<List<KeyValuePair<char, int>>, List<MovementQuantifierOptionItem>> _movementSuggestionCache =
+            new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<(string Prefix, int TranslationId), List<AliasSuggestion>> _aliasSuggestionCache = new();
+
         // =========================================================
         // CONSTRUCTION AND LIFECYCLE
         // =========================================================
@@ -587,6 +595,10 @@ namespace navigationshurely
         /// </summary>
         private void PersistAliasCatalogueChange()
         {
+            // Alias suggestion models are cached by prefix. A successful
+            // catalogue mutation invalidates those models before the next UI
+            // refresh so the right-hand list never shows stale aliases.
+            _aliasSuggestionCache.Clear();
             plumber.AliasOverrides = _aliasCatalog.ExportOverrides(plumber.AliasOverrides);
             plumber.AliasMappings = null;
             PersistSettingsSnapshot();
@@ -1134,8 +1146,11 @@ namespace navigationshurely
 
                 if (command != null)
                 {
-                    _diagnostics.Record(nameof(MainWindow), "NAVIGATION COMMAND",
-                        $"Mode={command.Mode}; Direction={command.Direction}; Quantity={command.Quantity}; SearchText=\"{command.SearchText}\"");
+                    if (_diagnostics.IsCollecting)
+                    {
+                        _diagnostics.Record(nameof(MainWindow), "NAVIGATION COMMAND",
+                            $"Mode={command.Mode}; Direction={command.Direction}; Quantity={command.Quantity}; SearchText=\"{command.SearchText}\"");
+                    }
                     navigator.ProcessCommand(command);
                     ApplyNavigationAnimations(command.Mode);
 
@@ -1708,6 +1723,11 @@ namespace navigationshurely
 
         private void RecordControlSnapshots(bool force = false)
         {
+            // Diagnostics are opt-in. Do not inspect controls, resolve profile
+            // configs, walk layout state, or allocate snapshot strings otherwise.
+            if (!_diagnostics.IsCollecting)
+                return;
+
             foreach (Controls control in Enum.GetValues(typeof(Controls)))
             {
                 Config config;
@@ -2166,14 +2186,14 @@ namespace navigationshurely
 
         private void ApplyBottomListVisibility()
         {
-            List<string> activeFilters = searchUiRequestedVisible
+            List<string>? activeFilters = searchUiRequestedVisible
                 ? navigator.GetActiveSearchFilters()
-                : new List<string>();
+                : null;
 
             bool showSearchFilters =
                 globalUiVisible &&
                 searchUiRequestedVisible &&
-                activeFilters.Count > 0;
+                (activeFilters?.Count ?? 0) > 0;
 
             bool showMovementEnders =
                 globalUiVisible &&
@@ -2183,21 +2203,23 @@ namespace navigationshurely
 
             if (showMovementEnders)
             {
-                bottomList.ItemTemplate =
-                    (DataTemplate)FindResource("MovementEnderTemplate");
-                bottomList.ItemsSource = movementEnderOptions;
+                SetItemTemplateIfChanged(
+                    bottomList,
+                    (DataTemplate)FindResource("MovementEnderTemplate"));
+                SetItemsSourceIfChanged(bottomList, movementEnderOptions);
             }
             else if (showSearchFilters)
             {
-                bottomList.ItemTemplate =
-                    (DataTemplate)FindResource("BottomListTextTemplate");
-                bottomList.ItemsSource = activeFilters;
+                SetItemTemplateIfChanged(
+                    bottomList,
+                    (DataTemplate)FindResource("BottomListTextTemplate"));
+                SetItemsSourceIfChanged(bottomList, activeFilters);
             }
             else
             {
                 // Do not leave movement-enders or filters in an inactive view.
                 bottomList.SelectedItem = null;
-                bottomList.ItemsSource = null;
+                SetItemsSourceIfChanged(bottomList, null);
             }
 
             Visibility visibility =
@@ -2215,10 +2237,11 @@ namespace navigationshurely
         {
             if (marksVisible)
             {
-                rightList.ItemTemplate =
-                    (DataTemplate)FindResource("MarkedVerseTemplate");
+                SetItemTemplateIfChanged(
+                    rightList,
+                    (DataTemplate)FindResource("MarkedVerseTemplate"));
 
-                rightList.ItemsSource = navigator.BookMarks()
+                SetItemsSourceIfChanged(rightList, navigator.BookMarks()
                     .OrderBy(pair => pair.Key)
                     .Select(pair => new MarkedVerseItem
                     {
@@ -2227,7 +2250,7 @@ namespace navigationshurely
                         Chapter = pair.Value.Chapter,
                         VerseNumber = pair.Value.VerseNumber
                     })
-                    .ToList();
+                    .ToList());
             }
 
             // Clearing is handled by ApplyRightListVisibility after the fade-out.
@@ -2269,22 +2292,12 @@ namespace navigationshurely
 
             if (bookPrefix != null)
             {
-                rightList.ItemTemplate =
-                    (DataTemplate)FindResource("BookAliasSuggestionTemplate");
-
-                rightList.ItemsSource =
-                    inputHandler.GetBookAliasSuggestions(bookPrefix)
-                        .Select(pair => new BookAliasSuggestionItem
-                        {
-                            Alias = pair.Key,
-
-                            BookId = pair.Value,
-
-                            BookTitle = Verse.GetBookTitle(
-                                pair.Value,
-                                _database.TranslationNumber())
-                        })
-                        .ToList();
+                SetItemTemplateIfChanged(
+                    rightList,
+                    (DataTemplate)FindResource("BookAliasSuggestionTemplate"));
+                SetItemsSourceIfChanged(
+                    rightList,
+                    GetCachedBookSuggestions(bookPrefix));
 
                 return;
             }
@@ -2295,22 +2308,12 @@ namespace navigationshurely
 
             if (IsChapterOrVerseMode())
             {
-                rightList.ItemTemplate =
-                    (DataTemplate)FindResource("MovementQuantifierTemplate");
-
-                rightList.ItemsSource =
-                    inputHandler.GetMovementQuantifierOptions()
-                        .Select(pair => new MovementQuantifierOptionItem
-                        {
-                            Character = pair.Key,
-
-                            Shortcut = pair.Key.ToString(),
-
-                            QuantityText = pair.Value >= 10
-                                ? $" - {pair.Value} (fast)"
-                                : $" - {pair.Value}"
-                        })
-                        .ToList();
+                SetItemTemplateIfChanged(
+                    rightList,
+                    (DataTemplate)FindResource("MovementQuantifierTemplate"));
+                SetItemsSourceIfChanged(
+                    rightList,
+                    GetCachedMovementSuggestions());
 
                 return;
             }
@@ -2325,11 +2328,77 @@ namespace navigationshurely
             if (prefix == null)
                 return;
 
-            rightList.ItemTemplate =
-                (DataTemplate)FindResource("AliasSuggestionTemplate");
+            SetItemTemplateIfChanged(
+                rightList,
+                (DataTemplate)FindResource("AliasSuggestionTemplate"));
+            SetItemsSourceIfChanged(
+                rightList,
+                GetCachedAliasSuggestions(prefix));
+        }
 
-            rightList.ItemsSource =
-                navigator.GetAliasSuggestions(prefix);
+        private List<BookAliasSuggestionItem> GetCachedBookSuggestions(string prefix)
+        {
+            int translationId = _database.TranslationNumber();
+            var key = (prefix, translationId);
+            if (_bookSuggestionCache.TryGetValue(key, out List<BookAliasSuggestionItem>? cached))
+                return cached;
+
+            List<BookAliasSuggestionItem> items = inputHandler.GetBookAliasSuggestions(prefix)
+                .Select(pair => new BookAliasSuggestionItem
+                {
+                    Alias = pair.Key,
+                    BookId = pair.Value,
+                    BookTitle = Verse.GetBookTitle(pair.Value, translationId)
+                })
+                .ToList();
+
+            _bookSuggestionCache[key] = items;
+            return items;
+        }
+
+        private List<MovementQuantifierOptionItem> GetCachedMovementSuggestions()
+        {
+            List<KeyValuePair<char, int>> options = inputHandler.GetMovementQuantifierOptions();
+            if (_movementSuggestionCache.TryGetValue(options, out List<MovementQuantifierOptionItem>? cached))
+                return cached;
+
+            List<MovementQuantifierOptionItem> items = options
+                .Select(pair => new MovementQuantifierOptionItem
+                {
+                    Character = pair.Key,
+                    Shortcut = pair.Key.ToString(),
+                    QuantityText = pair.Value >= 10
+                        ? $" - {pair.Value} (fast)"
+                        : $" - {pair.Value}"
+                })
+                .ToList();
+
+            _movementSuggestionCache[options] = items;
+            return items;
+        }
+
+        private List<AliasSuggestion> GetCachedAliasSuggestions(string prefix)
+        {
+            int translationId = _database.TranslationNumber();
+            var key = (prefix, translationId);
+            if (_aliasSuggestionCache.TryGetValue(key, out List<AliasSuggestion>? cached))
+                return cached;
+
+            List<AliasSuggestion> items = navigator.GetAliasSuggestions(prefix);
+            _aliasSuggestionCache[key] = items;
+            return items;
+        }
+
+        private static void SetItemsSourceIfChanged(ListView list, System.Collections.IEnumerable? source)
+        {
+            if (!ReferenceEquals(list.ItemsSource, source))
+                list.ItemsSource = source;
+        }
+
+        private static void SetItemTemplateIfChanged(ListView list, DataTemplate template)
+        {
+            if (!ReferenceEquals(list.ItemTemplate, template))
+                list.ItemTemplate = template;
         }
 
         private void ApplyRightListVisibility()
@@ -2736,7 +2805,7 @@ namespace navigationshurely
 
             titleBox.Text = currentVerse.ToString();
             verseBox.Text = currentVerse.Text;
-            translationBox.Text = _database.TranslationName().ToUpper();
+            translationBox.Text = _database.TranslationDisplayName();
             aliasBox.Text = navigator.AliasForCurrentVerse();
 
             AdjustVerseFontSize(force: true);
@@ -2914,9 +2983,10 @@ namespace navigationshurely
             List<Verse> searchResults = navigator.LocatedVerses();
 
             rightList.SelectedItem = null;
-            rightList.ItemTemplate =
-                (DataTemplate)FindResource("SearchVerseTemplate");
-            rightList.ItemsSource = searchResults;
+            SetItemTemplateIfChanged(
+                rightList,
+                (DataTemplate)FindResource("SearchVerseTemplate"));
+            SetItemsSourceIfChanged(rightList, searchResults);
             inputHandler.SetSearchResultsAvailable(searchResults.Count > 0);
 
             int frequency = searchResults.Count;
@@ -2938,11 +3008,12 @@ namespace navigationshurely
 
         private void DisplayFilters()
         {
-            bottomList.ItemTemplate =
-                (DataTemplate)FindResource("BottomListTextTemplate");
-
-            bottomList.ItemsSource =
-                navigator.GetActiveSearchFilters();
+            SetItemTemplateIfChanged(
+                bottomList,
+                (DataTemplate)FindResource("BottomListTextTemplate"));
+            SetItemsSourceIfChanged(
+                bottomList,
+                navigator.GetActiveSearchFilters());
         }
 
         private void ScrollRightList()
@@ -3227,8 +3298,12 @@ namespace navigationshurely
 
         private void ApplyNavigationAnimations(State mode)
         {
+            IReadOnlyList<AnimationRule> rules = librarian.CurrentProfile.AnimationRules;
+            if (rules.Count == 0)
+                return;
+
             string trigger = mode.ToString();
-            foreach (AnimationRule rule in librarian.CurrentProfile.AnimationRules)
+            foreach (AnimationRule rule in rules)
             {
                 if (!rule.Trigger.Equals("all", StringComparison.OrdinalIgnoreCase) &&
                     !rule.Trigger.Equals(trigger, StringComparison.OrdinalIgnoreCase))
