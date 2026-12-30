@@ -76,6 +76,7 @@ namespace navigationshurely
         private readonly TranslationCommandService translationCommandService;
         private readonly DiagnosticsService _diagnostics;
         private readonly BibleNavigator navigator;
+        private readonly BibleSearchCoordinator _searchCoordinator;
         private readonly AliasCatalogue _aliasCatalog;
 
         private readonly Librarian librarian =
@@ -130,6 +131,7 @@ namespace navigationshurely
         private bool searchUiRequestedVisible;
         private bool instantSearchEnabled;
         private bool scrollWheelNavigationEnabled;
+        private bool _isSchedulingInstantSearch;
         private string? _lastInstantSearchDraft;
 
         // Navigation hints are enabled by default to preserve the existing startup behaviour.
@@ -402,6 +404,7 @@ namespace navigationshurely
             inputHandler.AttachDiagnostics(_diagnostics);
             _database = BibleDatabase.Master(plumber.LastTranslationNumber);
             _database.Diagnostics = _diagnostics;
+            _searchCoordinator = new BibleSearchCoordinator(PublishSearchResultFromWorker);
             translationCommandService = new TranslationCommandService(_database);
             translationCommandService.ActiveTranslationChanged += RefreshAfterAdminTranslationChange;
             navigator = new BibleNavigator(
@@ -456,6 +459,7 @@ namespace navigationshurely
             navigator.CopyVerseName += CopyTitle;
             navigator.CopyBothTitleAndText += CopyAll;
             navigator.DisplaySearchResults += DisplaySearch;
+            navigator.SearchRequested += QueueSearch;
             navigator.FiltersHaveChanged += DisplayFilters;
             navigator.ChangeBackgroundPlease += ChangeBackgroundImage;
             navigator.InterfaceChange += SwitchLayouts;
@@ -568,6 +572,7 @@ namespace navigationshurely
         protected override void OnClosed(EventArgs e)
         {
             PrepareToClose();
+            _searchCoordinator.Dispose();
             base.OnClosed(e);
         }
 
@@ -1134,6 +1139,8 @@ namespace navigationshurely
         // Shared processing pipeline for keyboard and mouse input.
         private void HandleInputResult(EntireCommandStatus status)
         {
+            long searchGenerationAtInputStart = _searchCoordinator.LatestGeneration;
+
             if (_diagnostics.IsCollecting)
             {
                 _diagnostics.Record(nameof(MainWindow), "INPUT RESULT", status.ToString(),
@@ -1161,6 +1168,7 @@ namespace navigationshurely
                     InterfaceUpdate(commandWasProcessedByNavigator: true);
 
                     UpdateVerseDisplay();
+                    InvalidateSearchIfModeExited(searchGenerationAtInputStart);
 
                     return;
                 }
@@ -1168,6 +1176,16 @@ namespace navigationshurely
 
             RunInstantSearchIfNeeded();
             InterfaceUpdate(commandWasProcessedByNavigator: false);
+            InvalidateSearchIfModeExited(searchGenerationAtInputStart);
+        }
+
+        private void InvalidateSearchIfModeExited(long generationAtInputStart)
+        {
+            if (inputHandler.getState() is not (State.Query or State.Filter or State.Choice) &&
+                _searchCoordinator.LatestGeneration == generationAtInputStart)
+            {
+                _searchCoordinator.Invalidate();
+            }
         }
 
         private void AdminSesh()
@@ -1488,6 +1506,7 @@ namespace navigationshurely
             instantSearchEnabled = enabled;
             plumber.InstantSearchEnabled = enabled;
             _lastInstantSearchDraft = null;
+            _searchCoordinator.Invalidate();
             PersistSettingsSnapshot();
 
             if (enabled)
@@ -1506,14 +1525,28 @@ namespace navigationshurely
 
         private void RunInstantSearchIfNeeded()
         {
-            if (!instantSearchEnabled ||
-                inputHandler.getState() is not (State.Query or State.Filter) ||
-                !inputHandler.CanRunSearchImmediately)
+            State state = inputHandler.getState();
+            if (state is not (State.Query or State.Filter))
+                return;
+
+            if (!inputHandler.CanRunSearchImmediately)
             {
+                // A cleared or unfinished draft supersedes any search that was
+                // still running for the previous complete draft.
+                _searchCoordinator.Invalidate();
                 return;
             }
 
             string draft = inputHandler.CurrentSearchDraft;
+            if (!instantSearchEnabled)
+            {
+                // With live search disabled, an edited draft must still make
+                // any result for the previously submitted draft obsolete.
+                if (!string.Equals(draft, _lastInstantSearchDraft, StringComparison.Ordinal))
+                    _searchCoordinator.Invalidate();
+                return;
+            }
+
             if (string.IsNullOrWhiteSpace(draft) ||
                 string.Equals(draft, _lastInstantSearchDraft, StringComparison.Ordinal))
             {
@@ -1522,6 +1555,7 @@ namespace navigationshurely
 
             try
             {
+                _isSchedulingInstantSearch = true;
                 navigator.ProcessCommand(new Command
                 {
                     Mode = State.Query,
@@ -1537,6 +1571,80 @@ namespace navigationshurely
                 _diagnostics.Record(nameof(MainWindow), "INSTANT SEARCH",
                     "The live search draft could not be processed.", ex.ToString());
             }
+            finally
+            {
+                _isSchedulingInstantSearch = false;
+            }
+        }
+
+        private void QueueSearch(
+            SearchRequest request,
+            string searchQuery,
+            string databasePath,
+            int displayTranslationId,
+            long databaseVersion)
+        {
+            if (_isSchedulingInstantSearch)
+            {
+                // Short-only terms cannot use the trigram index and fall back
+                // to the translation-wide exact SQL scan. Give those live
+                // drafts a longer quiet period without suppressing valid hits.
+                TimeSpan delay = BibleSearchCoordinator.HasIndexedTerm(request.SearchText)
+                    ? TimeSpan.FromMilliseconds(160)
+                    : TimeSpan.FromMilliseconds(320);
+
+                _searchCoordinator.ScheduleDebounced(
+                    request,
+                    searchQuery,
+                    databasePath,
+                    displayTranslationId,
+                    databaseVersion,
+                    delay);
+                inputHandler.SetSearchResultsAvailable(false);
+                return;
+            }
+
+            // Explicit Enter/refresh requests bypass the live-search debounce.
+            _searchCoordinator.ScheduleImmediate(
+                request,
+                searchQuery,
+                databasePath,
+                displayTranslationId,
+                databaseVersion);
+            inputHandler.SetSearchResultsAvailable(false);
+
+            if (inputHandler.getState() is State.Query or State.Filter)
+                _lastInstantSearchDraft = inputHandler.CurrentSearchDraft;
+        }
+
+        private void PublishSearchResultFromWorker(BibleSearchWorkResult result)
+        {
+            if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                return;
+
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                // Check again after dispatch: another key may have queued a
+                // newer search while this result was waiting for the UI thread.
+                if (result.Generation != _searchCoordinator.LatestGeneration ||
+                    result.DatabaseVersion != _database.SearchDataVersion ||
+                    result.DisplayTranslationId != _database.TranslationNumber())
+                {
+                    return;
+                }
+
+                if (result.Error != null)
+                {
+                    _diagnostics.Record(nameof(MainWindow), "BACKGROUND SEARCH",
+                        "The search worker could not complete the current request.",
+                        result.Error.ToString());
+                    return;
+                }
+
+                navigator.CompleteSearch(
+                    result.SearchQuery,
+                    result.Results ?? new List<Verse>());
+            }));
         }
 
         private void MainWindow_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -2106,6 +2214,7 @@ namespace navigationshurely
             if (visible)
             {
                 _lastInstantSearchDraft = null;
+                _searchCoordinator.Invalidate();
 
                 // A previous chapter/verse suggestion list (or an old search)
                 // must never masquerade as this session's search results.
@@ -2124,6 +2233,10 @@ namespace navigationshurely
             }
             else
             {
+                // A search session has ended. Reject queued/in-flight results
+                // even when the parser exits through a non-keyboard path.
+                _searchCoordinator.Invalidate();
+
                 // Restore whichever right-hand list belonged to the mode
                 // that was active before search was opened.
                 if (marksVisible)

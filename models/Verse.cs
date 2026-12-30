@@ -12,8 +12,11 @@ namespace navigationshurely.models
         public event PropertyChangedEventHandler? PropertyChanged;
 
         private bool _selected;
-        private IReadOnlyDictionary<int, string> _translationTexts =
-            new Dictionary<int, string>();
+        // Location-only search results have no attached text dictionary.
+        // Full verse instances receive the immutable translation data below.
+        private IReadOnlyDictionary<int, string>? _translationTexts;
+        private int _cachedReferenceTranslationId = int.MinValue;
+        private string? _cachedSearchReferenceText;
 
         public Verse() { }
 
@@ -59,8 +62,11 @@ namespace navigationshurely.models
                 BibleDatabase database = BibleDatabase.Master();
 
                 int activeTranslation = database.TranslationNumber();
-                if (_translationTexts.TryGetValue(activeTranslation, out string? text))
+                if (_translationTexts != null &&
+                    _translationTexts.TryGetValue(activeTranslation, out string? text))
+                {
                     return text;
+                }
 
                 // Keep compatibility with lightweight Verse instances and older
                 // data objects that only carry the original bilingual fields.
@@ -80,6 +86,24 @@ namespace navigationshurely.models
             PropertyChanged?.Invoke(
                 this,
                 new PropertyChangedEventArgs(propertyName));
+        }
+
+        /// <summary>
+        /// Returns the reference used by Choice-mode filtering. Cache it on the
+        /// lightweight result object so each later filter keystroke does not
+        /// rebuild the same book title and chapter/verse string.
+        /// </summary>
+        public string SearchReferenceText(int translationId)
+        {
+            if (_cachedSearchReferenceText == null ||
+                _cachedReferenceTranslationId != translationId)
+            {
+                _cachedSearchReferenceText = GetBookTitle(BookId, translationId) +
+                    " " + Chapter.ToString() + ":" + VerseNumber.ToString();
+                _cachedReferenceTranslationId = translationId;
+            }
+
+            return _cachedSearchReferenceText;
         }
 
         public override string ToString()

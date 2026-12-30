@@ -52,6 +52,8 @@ public class BibleNavigator
     private bool isGlobalUiVisible;
     private string searchQuery = string.Empty;
     private string searchPortion = string.Empty;
+    private string _lastFilteredSearchPortion = string.Empty;
+    private int _filteredReferenceTranslationId = -1;
     private EntireCommandStatus validityCheck;
     private Dictionary<int, VerseReference> markedVerses;
     private readonly AliasCatalogue _aliasCatalog;
@@ -64,6 +66,7 @@ public class BibleNavigator
     public event Action? CopyBothTitleAndText;
     public event Action? InterfaceChange;
     public event Action<State>? DisplaySearchResults;
+    public event Action<SearchRequest, string, string, int, long>? SearchRequested;
     public event Action? FiltersHaveChanged;
     public event Action<bool>? SearchUiVisibilityChanged;
     public event Action? UserScrolledSomewhere;
@@ -503,19 +506,50 @@ public class BibleNavigator
         // one object instead of walking the entire previous result set.
         SetSelectedSearchVerse(null);
 
-        locatedVerses = _database.Search(userRequest) ?? new List<Verse>();
+        if (userRequest == null)
+            return;
+
+        SearchRequest requestSnapshot = CloneSearchRequest(userRequest);
+        Action<SearchRequest, string, string, int, long>? handler = SearchRequested;
+        if (handler != null)
+        {
+            // Snapshot all mutable search inputs before handing work to the
+            // serialized worker. The WPF window schedules/publishes the result.
+            handler(
+                requestSnapshot,
+                searchQuery,
+                _database.DatabasePath,
+                _database.TranslationNumber(),
+                _database.SearchDataVersion);
+            return;
+        }
+
+        // Retain the synchronous path for non-WPF consumers which do not wire
+        // the background coordinator.
+        CompleteSearch(searchQuery, _database.Search(requestSnapshot));
+    }
+
+    /// <summary>Applies only the newest background search result on the UI thread.</summary>
+    public void CompleteSearch(string query, List<Verse> results)
+    {
+        SetSelectedSearchVerse(null);
+        searchQuery = query ?? string.Empty;
+        locatedVerses = results ?? new List<Verse>();
+        filteringListedVerses = locatedVerses;
+        searchPortion = string.Empty;
+        _lastFilteredSearchPortion = string.Empty;
+        _filteredReferenceTranslationId = _database.TranslationNumber();
+        choiceVerseIndex = 0;
+
+        if (filteringListedVerses.Count > 0)
+            SetSelectedSearchVerse(filteringListedVerses[0]);
+
         if (Diagnostics?.IsCollecting == true)
         {
             Diagnostics.Record(nameof(BibleNavigator), "SEARCH RESULTS",
                 $"Search completed: {locatedVerses.Count} result(s).",
                 $"Query=\"{searchQuery}\"; Request={DiagnosticsSnapshot()}");
         }
-        filteringListedVerses = locatedVerses;
-        searchPortion = string.Empty;
-        choiceVerseIndex = 0;
-
-        if (filteringListedVerses.Count > 0)
-            SetSelectedSearchVerse(filteringListedVerses[0]);
 
         if (Diagnostics?.IsCollecting == true)
             RecordEvent(nameof(DisplaySearchResults), $"mode={State.Choice}; results={locatedVerses.Count}");
@@ -524,6 +558,21 @@ public class BibleNavigator
             RecordEvent(nameof(UserScrolledSomewhere), $"selected={choiceVerseIndex}; count={filteringListedVerses.Count}");
         UserScrolledSomewhere?.Invoke();
     }
+
+    private static SearchRequest CloneSearchRequest(SearchRequest request) => new()
+    {
+        SearchText = request.SearchText,
+        LanguageSpecified = request.LanguageSpecified,
+        UseCurrentTranslation = request.UseCurrentTranslation,
+        OrderSpecified = request.OrderSpecified,
+        CaseSensitive = request.CaseSensitive,
+        BookId = request.BookId,
+        Chapter = request.Chapter,
+        Verse = request.Verse,
+        Testament = request.Testament,
+        TranslationId = request.TranslationId,
+        SearchMode = request.SearchMode
+    };
 
     private void ChoiceMade()
     {
@@ -590,14 +639,48 @@ public class BibleNavigator
 
     private void UpdateFilteredVerses()
     {
-        filteringListedVerses = string.IsNullOrEmpty(searchPortion)
-            ? locatedVerses
-            : locatedVerses
-                .Where(verse => verse.ToString().Contains(
+        int translationId = _database.TranslationNumber();
+
+        if (string.IsNullOrEmpty(searchPortion))
+        {
+            filteringListedVerses = locatedVerses;
+        }
+        else
+        {
+            // Appending to the current filter can only remove candidates. Reuse
+            // that already-matching subset; edits/deletions restart from the
+            // original search results so substring semantics remain exact.
+            bool canNarrowPreviousSubset =
+                _filteredReferenceTranslationId == translationId &&
+                searchPortion.Length > _lastFilteredSearchPortion.Length &&
+                searchPortion.StartsWith(
+                    _lastFilteredSearchPortion,
+                    StringComparison.OrdinalIgnoreCase);
+
+            List<Verse> source = canNarrowPreviousSubset
+                ? filteringListedVerses
+                : locatedVerses;
+            var filtered = new List<Verse>(source.Count);
+
+            foreach (Verse verse in source)
+            {
+                if (verse.SearchReferenceText(translationId).Contains(
                     searchPortion,
                     StringComparison.OrdinalIgnoreCase))
-                .ToList();
+                {
+                    filtered.Add(verse);
+                }
+            }
 
+            // If every candidate still matches, retain the source list object
+            // so the WPF ListView does not receive an unnecessary new source.
+            filteringListedVerses = filtered.Count == source.Count
+                ? source
+                : filtered;
+        }
+
+        _lastFilteredSearchPortion = searchPortion;
+        _filteredReferenceTranslationId = translationId;
         choiceVerseIndex = 0;
         SetSelectedSearchVerse(
             filteringListedVerses.Count > 0
@@ -1350,6 +1433,9 @@ public class BibleNavigator
 
         locatedVerses = new List<Verse>();
         filteringListedVerses = new List<Verse>();
+        searchPortion = string.Empty;
+        _lastFilteredSearchPortion = string.Empty;
+        _filteredReferenceTranslationId = _database.TranslationNumber();
         choiceVerseIndex = 0;
 
         if (userRequest != null)

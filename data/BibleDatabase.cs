@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using navigationshurely.models;
 using navigationshurely.services;
 using System.IO;
+using System.Threading;
 
 namespace BibleApp.Data;
 
@@ -15,6 +16,7 @@ public class BibleDatabase
     private string _databasePath;
     private int translationNumber;
     private static BibleDatabase? databaseInstance;
+    private long _searchDataVersion;
 
     private static string UserDatabasePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -23,7 +25,52 @@ public class BibleDatabase
 
     // Exposed read-only for importer diagnostics and same-file protection.
     public string DatabasePath => _databasePath;
+    public long SearchDataVersion => Interlocked.Read(ref _searchDataVersion);
     public static string UserDatabasePathForDiagnostics => UserDatabasePath;
+
+    /// <summary>
+    /// Creates a private database instance for the serialized background search
+    /// worker. The instance and its SQLite connections are created and used
+    /// exclusively on that worker thread; it never shares the UI connection.
+    /// </summary>
+    internal static BibleDatabase CreateSearchWorker(string databasePath, int displayTranslationId)
+    {
+        var workerDatabase = new BibleDatabase(databasePath);
+        try
+        {
+            workerDatabase.translationNumber = workerDatabase.HasTranslation(displayTranslationId)
+                ? displayTranslationId
+                : 1;
+            return workerDatabase;
+        }
+        catch
+        {
+            workerDatabase.DisposeSearchWorker();
+            throw;
+        }
+    }
+
+    /// <summary>Updates the display-translation snapshot used by background searches.</summary>
+    internal void SetSearchWorkerTranslation(int displayTranslationId)
+    {
+        int requestedTranslation = HasTranslation(displayTranslationId)
+            ? displayTranslationId
+            : 1;
+
+        if (translationNumber == requestedTranslation)
+            return;
+
+        translationNumber = requestedTranslation;
+        InvalidateChapterCatalog();
+    }
+
+    /// <summary>Closes the private connections owned by a background search replica.</summary>
+    internal void DisposeSearchWorker()
+    {
+        _searchIndex?.Dispose();
+        _searchIndex = null;
+        _connection.Dispose();
+    }
 
     // Verse content is immutable and shared. Verse is only a lightweight,
     // per-consumer wrapper because its Selected property is mutable UI state.
@@ -639,6 +686,7 @@ public class BibleDatabase
         ClearVerseCache();
         InvalidateTranslationMetadata();
         _searchIndex?.Invalidate();
+        Interlocked.Increment(ref _searchDataVersion);
         if (Diagnostics?.IsCollecting == true)
             RecordOperation("ImportTranslation", $"id={translationId}; name={name}; language={language}; verses={verseCount}; books={books.Count}; chapters={chapters.Count}; format={sourceFormat}");
         return (translationId, verseCount, books.Count, chapters.Count);
@@ -678,6 +726,7 @@ public class BibleDatabase
         ClearVerseCache();
         InvalidateTranslationMetadata();
         _searchIndex?.Invalidate();
+        Interlocked.Increment(ref _searchDataVersion);
         if (Diagnostics?.IsCollecting == true)
             RecordOperation("RemoveTranslation", $"id={translationId}; active={translationNumber}");
     }
